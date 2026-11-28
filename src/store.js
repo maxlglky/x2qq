@@ -182,6 +182,33 @@ export class Store {
     return group?.translate === true;
   }
 
+  /**
+   * 「推广内容」是否转发。默认开（推），关掉后新推会先让大模型判断是不是推广。
+   * @param {boolean} on true = 推广也转发；false = 过滤推广
+   */
+  setPromo(openid, on) {
+    let group = this.groups.find((g) => g.openid === openid);
+    if (!group) {
+      this.addGroup(openid, { source: 'command', enabled: false });
+      group = this.groups.find((g) => g.openid === openid);
+    }
+    const before = group.promo !== false;
+    group.promo = on === true;
+    group.updatedAt = new Date().toISOString();
+    return before !== group.promo;
+  }
+
+  isPromoOn(openid) {
+    const group = this.groups.find((g) => g.openid === openid);
+    return group?.promo !== false;
+  }
+
+  /** 这个会话要不要过「推广判定」（只有显式 /推广 关 过才需要）。 */
+  wantsPromoFilter(openid) {
+    const group = this.groups.find((g) => g.openid === openid);
+    return Boolean(group) && group.promo === false;
+  }
+
   /** 订阅/退订某个账号；返回 true 表示状态有变化。 */
   setAccountSub(openid, accountKey, on) {
     const group = this.groups.find((g) => g.openid === openid);

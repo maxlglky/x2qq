@@ -26,7 +26,12 @@ import {
   isOwnTimelineItem,
 } from '../src/xgraphql.js';
 import { isVerifiedAuthor } from '../src/fx.js';
-import { cleanTranslation, translateConfig, translateWithApi } from '../src/translate.js';
+import {
+  classifyPromo,
+  cleanTranslation,
+  translateConfig,
+  translateWithApi,
+} from '../src/translate.js';
 import { formatFooterTime, originalImageUrl, videoFileName } from '../src/util.js';
 import {
   formatTweet,
@@ -1523,6 +1528,166 @@ test('回复正文开头的 @被回复人 会去掉（译文也去掉）', () =>
   };
   const kept = formatTweetMarkdown(normal, cfg, {});
   assert.match(kept, /@airi_sato0624/);
+});
+
+test('推广判定：PROMO/OK 解析、缺配置报错、判定失败按非推广', async () => {
+  const api = {
+    displayName: '大肥鱼',
+    model: 'm',
+    baseUrl: 'https://api.test',
+    apiKey: 'k',
+    timeoutMs: 5000,
+  };
+
+  const fake = (content, status = 200) => async () => ({
+    status,
+    data: { choices: [{ message: { content } }] },
+  });
+
+  assert.deepEqual(
+    (await classifyPromo('买它！优惠券码 ABC', api, { request: fake('PROMO') })).promo,
+    true,
+  );
+  assert.deepEqual((await classifyPromo('今天的演出谢谢大家', api, { request: fake('OK') })).promo, false);
+  // 模型多输出标点/小写也能认
+  assert.equal((await classifyPromo('x', api, { request: fake(' promo. ') })).promo, true);
+  // 空内容当非推广
+  assert.equal((await classifyPromo('   ', api, { request: fake('PROMO') })).promo, false);
+  // 配置不全要抛错
+  await assert.rejects(classifyPromo('x', {}, { request: fake('OK') }), /需要大模型配置/);
+  // 接口报错要抛错
+  await assert.rejects(
+    classifyPromo('x', api, { request: async () => ({ status: 500, data: { error: { message: 'boom' } } }) }),
+    /boom/,
+  );
+
+  // poller.checkPromo：provider=x 直接跳过；接口失败按非推广
+  const poller = new Poller({ cfg: baseConfig(), qq: null, store: null, logger: captureLogger() });
+  const noLlm = await poller.checkPromo({ ...baseConfig(), translate: { provider: 'x' } }, '文本');
+  assert.equal(noLlm.promo, false);
+  assert.equal(noLlm.skipped, true);
+
+  poller.request = async () => ({ status: 500, data: { error: { message: 'down' } } });
+  const failed = await poller.checkPromo(
+    { ...baseConfig(), translate: { provider: 'api', api } },
+    '文本',
+  );
+  assert.equal(failed.promo, false);
+  assert.match(failed.error, /down/);
+});
+
+test('store：推广开关默认开，只有显式关才需要过滤', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-'));
+  const store = new Store(join(dir, 'state.json'));
+  await store.load();
+  store.addGroup('G', { enabled: true });
+
+  assert.equal(store.isPromoOn('G'), true, '默认照常转发推广');
+  assert.equal(store.wantsPromoFilter('G'), false);
+
+  store.setPromo('G', false);
+  assert.equal(store.isPromoOn('G'), false);
+  assert.equal(store.wantsPromoFilter('G'), true);
+
+  store.setPromo('G', true);
+  assert.equal(store.wantsPromoFilter('G'), false);
+  // 未登记的会话不算需要过滤
+  assert.equal(store.wantsPromoFilter('NOPE'), false);
+});
+
+test('推广过滤：/推广 关 的会话不推推广内容，其它会话照推', async () => {
+  const api = { displayName: '大肥鱼', model: 'm', baseUrl: 'https://api.test', apiKey: 'k' };
+
+  async function run({ promo, filterOn }) {
+    const dir = await mkdtemp(join(tmpdir(), 'x2qq-'));
+    const feed = join(dir, 'feed.json');
+    await writeFile(
+      feed,
+      JSON.stringify({
+        version: 'https://jsonfeed.org/version/1.1',
+        items: [
+          {
+            id: 'h1',
+            url: 'https://x.com/yunachan_akb48/status/1234567890',
+            title: '新推文一条',
+            date_published: '2026-11-20T12:00:00.000Z',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const sent = [];
+    const { server, port } = await startMockQq((url) => sent.push(url));
+    try {
+      const cfg = baseConfig({
+        file: feed,
+        qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      });
+      cfg.translate = { provider: 'api', api };
+
+      const store = new Store(join(dir, 'state.json'));
+      await store.load();
+      store.addGroup('GROUP_FILTER', { enabled: true });
+      store.setAccountSub('GROUP_FILTER', 'default', true);
+      if (filterOn) store.setPromo('GROUP_FILTER', false);
+      store.addGroup('GROUP_ALL', { enabled: true });
+      store.setAccountSub('GROUP_ALL', 'default', true);
+
+      const poller = new Poller({
+        cfg,
+        qq: new QQClient(cfg, captureLogger()),
+        store,
+        logger: captureLogger(),
+        request,
+      });
+      let calls = 0;
+      poller.checkPromo = async () => {
+        calls += 1;
+        return { promo };
+      };
+      await poller.tick();
+      return { sent, calls, store };
+    } finally {
+      server.close();
+    }
+  }
+
+  // 判定为推广：过滤会话不推，另一个照推；只调一次大模型
+  const promo = await run({ promo: true, filterOn: true });
+  assert.equal(promo.calls, 1, '有会话需要过滤才判定，且每条只判一次');
+  assert.ok(promo.sent.some((u) => u.includes('GROUP_ALL')), '没开过滤的会话照推');
+  assert.ok(!promo.sent.some((u) => u.includes('GROUP_FILTER')), '开了过滤的会话不推推广');
+
+  // 判定不是推广：两个会话都推
+  const normal = await run({ promo: false, filterOn: true });
+  assert.ok(normal.sent.some((u) => u.includes('GROUP_ALL')));
+  assert.ok(normal.sent.some((u) => u.includes('GROUP_FILTER')));
+
+  // 没人开过滤：根本不去判定
+  const noFilter = await run({ promo: true, filterOn: false });
+  assert.equal(noFilter.calls, 0, '没有会话订阅过滤时不该发去判断');
+  assert.ok(noFilter.sent.some((u) => u.includes('GROUP_ALL')));
+});
+
+test('推广判定只看主推正文，引用和父推不参与', () => {
+  const poller = new Poller({ cfg: baseConfig(), qq: null, store: null, logger: captureLogger() });
+
+  const display = {
+    text: '今日のライブ最高だった！',
+    quote: { text: '激安セール開催！クーポンコードで20%OFF' },
+    replyTo: { text: '抽選でプレゼント' },
+  };
+  const tweet = { text: '（时间线里的原始文本）' };
+
+  // 只取主推正文，引用 / 父推都不进判定文本
+  assert.equal(poller.promoSourceText(display, tweet), '今日のライブ最高だった！');
+  assert.doesNotMatch(poller.promoSourceText(display, tweet), /セール|プレゼント/);
+
+  // 没有 displayTweet 时退回 tweet.text
+  assert.equal(poller.promoSourceText(null, tweet), '（时间线里的原始文本）');
+  // 都没有就给空串
+  assert.equal(poller.promoSourceText(null, null), '');
 });
 
 test('页脚时间是「日期，时间」格式（全角逗号）', () => {

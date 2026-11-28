@@ -472,6 +472,35 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         return;
       }
 
+      // 「/推广 开」「/推广 关」：关掉后新推会先让大模型判断是不是推广内容
+      const promoMatch = norm.match(/^\/?推广(?:\s+(开|开启|启用|on|关|关闭|停用|off))?$/);
+      if (promoMatch) {
+        logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        const arg = promoMatch[1] || '';
+        const wantOn = ['开', '开启', '启用', 'on'].includes(arg);
+        const wantOff = ['关', '关闭', '停用', 'off'].includes(arg);
+        let replyText;
+        if (wantOn || wantOff) {
+          store.setPromo(openid, wantOn);
+          await store.save();
+          replyText = wantOn
+            ? '✅ 已开启推广内容转发：之后不再做推广判定，所有新推都会推。'
+            : '🔕 已关闭推广内容转发：新推会先让大模型判断，是推广内容就不推。\n（需要 translate.provider = api，否则判定会跳过）';
+          logger.info(`会话 ${openid} 推广转发 -> ${wantOn ? '开' : '关'}`);
+        } else {
+          const here = String(openid).startsWith('c2c:') ? '本会话' : '本群';
+          replyText = store.isPromoOn(openid)
+            ? `ℹ️ ${here}推广内容转发：开（照常转发；发「/推广 关」改为过滤推广）`
+            : `ℹ️ ${here}推广内容转发：关（先让大模型判断，推广不发；发「/推广 开」恢复）`;
+        }
+        if (commands.reply !== false && msg.msgId) {
+          qq.sendGroupReply(openid, replyText, msg.msgId).catch((err) =>
+            logger.warn(`指令回复失败: ${err.message}`),
+          );
+        }
+        return;
+      }
+
       // 「/转推 <推文id>」：立刻把这条推文发出来（不看订阅、不看新旧）
       if (matchKeyword(msg.content, retweetWords)) {
         logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);

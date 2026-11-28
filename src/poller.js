@@ -10,7 +10,7 @@ import {
 } from './xgraphql.js';
 import { fetchTweetDetail, resolveRepost } from './fx.js';
 import { buildArkCard, formatTweet, formatTweetMarkdown } from './format.js';
-import { translateConfig, translateWithApi } from './translate.js';
+import { classifyPromo, translateConfig, translateWithApi } from './translate.js';
 import { originalImageUrl, sleep, videoFileName } from './util.js';
 
 /**
@@ -456,6 +456,8 @@ export class Poller {
       this.logger.debug(`[${label}] 没有订阅该账号的群`);
       return { fetched: collected.length, seeded: 0, sent: 0, groups: 0 };
     }
+    // 只有显式 /推广 关 的会话才需要过推广判定；没人需要就不去调大模型
+    const promoGroups = groups.filter((g) => this.store?.wantsPromoFilter?.(g.openid));
 
     // 陈旧推文过滤：停机一晚上再启动时，别把十几小时前的推当"新推"补发
     const maxPushAgeHours = acfg.forward.maxPushAgeHours ?? 6;
@@ -511,6 +513,22 @@ export class Poller {
 
       let anySuccess = false;
       let header = null;
+      // 需要的话先问一次大模型：推广内容就不推（只推给没开过滤的会话）
+      let targets = groups;
+      if (promoGroups.length) {
+        const verdict = await this.checkPromo(acfg, this.promoSourceText(displayTweet, tweet));
+        if (verdict.promo) {
+          targets = groups.filter((g) => !this.store?.wantsPromoFilter?.(g.openid));
+          this.logger.info(
+            `[${label}] ${key} 判定为推广内容，跳过 ${promoGroups.length} 个开了「推广 关」的会话`,
+          );
+          if (!targets.length) {
+            this.store.markSeen(this.seenKey(account, key));
+            await this.store.save();
+            continue;
+          }
+        }
+      }
       const extras = await this.fetchTweetExtras(acfg, detail?.id || statusId);
       const { photos, cardSource } = this.buildPhotos(detail, tweet, extras, acfg);
       const videos = this.nameVideos(
@@ -566,7 +584,7 @@ export class Poller {
       let translatedQuoteText = '';
       let translatedReplyText = '';
       let translateBy = '';
-      if (groups.some((g) => g.translate === true)) {
+      if (targets.some((g) => g.translate === true)) {
         const main = await this.translateBody(
           acfg,
           detail?.text || displayTweet?.text || tweet?.text,
@@ -594,7 +612,7 @@ export class Poller {
         if (!translatedText) translateBy = '';
       }
 
-      for (const group of groups) {
+      for (const group of targets) {
         const flags = this.store?.getItemFlags?.(group.openid, label) || { replies: true, retweets: true };
         if (tweet.isReply && !flags.replies) continue;
         if (tweet.isRetweet && !flags.retweets) continue;
@@ -861,6 +879,34 @@ export class Poller {
         }),
       arkBuilder: (imageUrl) => buildArkCard(tweet, acfg, imageUrl),
     });
+  }
+
+  /**
+   * 送去做推广判定的正文：只看这条推文自己的正文。
+   * 引用推文的内容、被回复的那条原推都不参与判定（用户明确要求）。
+   */
+  promoSourceText(displayTweet, tweet) {
+    return String(displayTweet?.text || tweet?.text || '').trim();
+  }
+
+  /**
+   * 判断一条推文是不是推广内容（复用翻译那套大模型配置）。
+   * 没配大模型、或者判定失败时都按「不是推广」处理，宁可多推也不误吞。
+   */
+  async checkPromo(acfg, text) {
+    const conf = translateConfig(acfg);
+    if (conf.provider !== 'api') return { promo: false, skipped: true };
+    const source = String(text || '').trim();
+    if (!source) return { promo: false };
+    try {
+      return await classifyPromo(source, conf.api, {
+        request: this.request,
+        logger: this.logger,
+      });
+    } catch (err) {
+      this.logger.warn(`推广判定失败（按非推广继续）: ${err.message}`);
+      return { promo: false, error: err.message };
+    }
   }
 
   /** 把某个账号当前源里的推文全部标记为已读（订阅时避免刷屏）。 */

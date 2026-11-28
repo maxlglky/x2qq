@@ -93,3 +93,75 @@ export async function translateWithApi(text, apiCfg = {}, { request = requestJso
   logger?.debug?.(`大模型翻译完成：${source.length} 字 -> ${out.length} 字`);
   return out;
 }
+
+/** 推广判定的系统提示词：只让模型回答 PROMO / OK。 */
+const PROMO_PROMPT = [
+  '你是推文内容审核器。判断用户给出的推文是不是「推广内容」。',
+  '算推广：广告、带货、优惠券/折扣码、限时促销、抽奖引流、付费推广、affiliate 链接、',
+  '商业合作宣传，以及以卖货/卖票为目的的推销（带购买链接、促销价、催下单）。',
+  '不算推广（即使提到票务）：单纯的出演/活动/发售情报，例如时间、地点、场次、',
+  '票种与售票时间、作品信息、官方公告；粉丝向的日常分享、感谢、自拍、演出感想也不算。',
+  '只回答一个词：PROMO（是推广）或 OK（不是推广），不要解释，不要标点。',
+].join('\n');
+
+/**
+ * 用大模型判断一条推文是不是推广内容。
+ * @returns {Promise<{promo:boolean, answer:string}>} 无法判断时抛错，由上层决定如何处理
+ */
+export async function classifyPromo(text, apiCfg = {}, { request = requestJson, logger } = {}) {
+  const source = String(text || '').trim();
+  if (!source) return { promo: false, answer: 'EMPTY' };
+  const { baseUrl, apiKey, model, timeoutMs } = apiCfg;
+  if (!baseUrl || !apiKey || !model) {
+    throw new Error('推广判定需要大模型配置（baseUrl / model / apiKey）');
+  }
+
+  const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
+  const res = await request(url, {
+    method: 'POST',
+    timeoutMs,
+    maxBytes: 1024 * 1024,
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      stream: false,
+      messages: [
+        { role: 'system', content: PROMO_PROMPT },
+        { role: 'user', content: source.slice(0, 2000) },
+      ],
+    }),
+  });
+
+  let data = res.data;
+  if (data === undefined && res.text) {
+    try {
+      data = JSON.parse(res.text);
+    } catch {
+      throw new Error(`推广判定接口返回的不是 JSON (HTTP ${res.status})`);
+    }
+  }
+  if (res.status < 200 || res.status >= 300) {
+    const detail = data?.error?.message || data?.message || `HTTP ${res.status}`;
+    throw new Error(`推广判定接口返回错误: ${detail}`);
+  }
+
+  // 推理型模型可能把内容写进 reasoning_content；content 为空时用结尾那段兜底
+  const message = data?.choices?.[0]?.message || {};
+  let answerRaw = cleanTranslation(message.content);
+  if (!answerRaw) {
+    const reasoning = String(message.reasoning_content || '').trim();
+    const tail = reasoning.slice(-60);
+    if (/PROMO/i.test(tail)) answerRaw = 'PROMO';
+    else if (/\bOK\b/i.test(tail)) answerRaw = 'OK';
+  }
+  const answer = answerRaw.replace(/[^A-Za-z]/g, '').toUpperCase();
+  if (!answer) throw new Error('推广判定没有返回内容');
+  const promo = answer.includes('PROMO');
+  logger?.debug?.(`推广判定：${promo ? 'PROMO' : 'OK'}（${answer}）`);
+  return { promo, answer };
+}
