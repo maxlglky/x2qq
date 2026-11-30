@@ -22,6 +22,8 @@ import {
   extractPhotoTags,
   extractCardLink,
   extractEntityHashtags,
+  BUILTIN_QUERY_IDS,
+  XCookieClient,
   userInfo,
   xTweetToItem,
   isOwnTimelineItem,
@@ -1747,6 +1749,46 @@ test('标签边界和 X 一致：数字开头的 #17公開されました 不算
   assert.deepEqual(extractEntityHashtags(wrapped), ['前島亜美', 'あみラボ']);
   // 没有 entities 时返回空数组，让渲染层退回正则
   assert.deepEqual(extractEntityHashtags({ legacy: { full_text: 'x' } }), []);
+});
+
+test('queryId 抓不到时退回内置兜底表，抓得到时用新抓的', async () => {
+  const mk = (request) =>
+    new XCookieClient(
+      { net: { xCookie: 'auth_token=abc' } },
+      { request, logger: captureLogger(), stateFile: null },
+    );
+
+  // 内置表至少要覆盖代码里用到的 4 个操作
+  for (const op of ['UserByScreenName', 'TweetResultByRestId', 'UserTweets', 'UserRepliesTimeline']) {
+    assert.ok(BUILTIN_QUERY_IDS[op], `内置表缺少 ${op}`);
+  }
+
+  // 1) 首页没有前端 js 包（X 现在的未登录壳页）→ 退回内置表，不抛错
+  const noBundles = mk(async () => ({ status: 200, text: '<html>no bundles here</html>' }));
+  const ids = await noBundles.refreshQueryIds();
+  assert.equal(ids.UserTweets, BUILTIN_QUERY_IDS.UserTweets);
+  assert.equal(ids.UserRepliesTimeline, BUILTIN_QUERY_IDS.UserRepliesTimeline);
+
+  // 2) 首页里有包 → 用抓到的值覆盖内置表，缺的操作仍用内置补
+  const html = `<script src="https://abs.twimg.com/responsive-web/client-web/main.abc123.js"></script>`;
+  const bundle = 'var a={queryId:"NEWID_TWEETS",operationName:"UserTweets"},b={operationName:"UserByScreenName",queryId:"NEWID_USER"};';
+  const scraped = mk(async (url) => {
+    if (String(url).endsWith('.js')) return { status: 200, text: bundle };
+    return { status: 200, text: html };
+  });
+  const got = await scraped.refreshQueryIds();
+  assert.equal(got.UserTweets, 'NEWID_TWEETS');
+  assert.equal(got.UserByScreenName, 'NEWID_USER');
+  // 包里没出现的操作，用内置表补上
+  assert.equal(got.TweetResultByRestId, BUILTIN_QUERY_IDS.TweetResultByRestId);
+  assert.equal(got.UserRepliesTimeline, BUILTIN_QUERY_IDS.UserRepliesTimeline);
+
+  // 3) 已有缓存时不覆盖，只补缺失
+  const withCache = mk(async () => ({ status: 200, text: '<html></html>' }));
+  withCache.queryIds = { UserTweets: 'CACHED', UserByScreenName: 'CACHED_USER' };
+  await withCache.ensureQueryIds();
+  assert.equal(withCache.queryIds.UserTweets, 'CACHED');
+  assert.equal(withCache.queryIds.UserRepliesTimeline, BUILTIN_QUERY_IDS.UserRepliesTimeline);
 });
 
 test('页脚时间是「日期，时间」格式（全角逗号）', () => {

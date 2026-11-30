@@ -77,6 +77,20 @@ function documentHeaders(cookie) {
   };
 }
 
+/**
+ * queryId 兜底表：X 的抓包入口（首页内联的 js 包）在 2026-11 之后不再返回，
+ * 但只要 queryId 本身没轮换，接口照样能用。这里放一份「最近验证可用」的值，
+ * 抓不到新包时至少不会整个停摆。
+ * 最近验证：2026-11-30（与 state.json.xgraphql.json 里的缓存一致）。
+ * X 轮换后：日志会提示「内置 queryId 可能已过期」，这时需要重新抓包更新这张表。
+ */
+export const BUILTIN_QUERY_IDS = {
+  UserByScreenName: 'AMIBMjtxEEATh4z8V9GtRg',
+  TweetResultByRestId: 'U8lc5aomF5krJzZ9vJ9wxg',
+  UserTweets: 'Rf0Oc_XSVYjASOj-Jbz3Xg',
+  UserRepliesTimeline: 'e2U1WlALwVhjkDBJnkcLnA',
+};
+
 export class XCookieClient {
   constructor(cfg, { request, logger, stateFile } = {}) {
     this.cfg = cfg;
@@ -209,9 +223,21 @@ export class XCookieClient {
     }
 
     if (!found.UserTweets && !found.UserByScreenName) {
-      throw new Error('没能从 X 前端包里找到 queryId（X 可能改版了）');
+      // 抓不到新包（X 现在对未登录态只发 x-web 壳页）：退回内置表，别整个停摆
+      const filled = this.fillBuiltinQueryIds();
+      if (filled && this.queryIds.UserTweets && this.queryIds.UserByScreenName) {
+        if (this.logger) {
+          this.logger.warn(
+            'X 首页已不再内联前端 js 包，抓不到新 queryId；改用内置兜底表（若接口开始报 400，说明 X 已轮换，需要更新 BUILTIN_QUERY_IDS）',
+          );
+        }
+        return this.queryIds;
+      }
+      throw new Error('没能从 X 前端包里找到 queryId，内置兜底表也没有可用值');
     }
     this.queryIds = { ...this.queryIds, ...found };
+    // 抓到的包里不一定含全部操作（比如 UserRepliesTimeline），缺的用内置表补
+    this.fillBuiltinQueryIds();
     this.queryIdCandidates = candidates;
     this.queryIdsAt = new Date().toISOString();
     await this.saveState();
@@ -219,9 +245,25 @@ export class XCookieClient {
     return this.queryIds;
   }
 
+  /** 用内置表补上缺失的操作；返回是否有补充。 */
+  fillBuiltinQueryIds() {
+    let filled = 0;
+    for (const [op, id] of Object.entries(BUILTIN_QUERY_IDS)) {
+      if (!this.queryIds?.[op] && id) {
+        this.queryIds[op] = id;
+        filled += 1;
+      }
+    }
+    return filled;
+  }
+
   async ensureQueryIds() {
-    if (this.queryIds.UserTweets && this.queryIds.UserByScreenName) return this.queryIds;
+    if (this.queryIds.UserTweets && this.queryIds.UserByScreenName) {
+      this.fillBuiltinQueryIds();
+      return this.queryIds;
+    }
     await this.loadState();
+    this.fillBuiltinQueryIds();
     if (this.queryIds.UserTweets && this.queryIds.UserByScreenName) return this.queryIds;
     return this.refreshQueryIds();
   }
@@ -264,7 +306,16 @@ export class XCookieClient {
       if (err.code === 400 || /HTTP 40[04]/.test(err.message)) {
         if (this.logger) this.logger.warn(`X 接口 ${operation} 失败，刷新 queryId 后重试`);
         await this.refreshQueryIds();
-        return attempt();
+        try {
+          return await attempt();
+        } catch (err2) {
+          throw Object.assign(
+            new Error(
+              `X 接口 ${operation} 仍然失败（${err2.message}）；X 可能已轮换 queryId，需要更新 BUILTIN_QUERY_IDS 或 state.json.xgraphql.json`,
+            ),
+            { code: err2.code },
+          );
+        }
       }
       throw err;
     }

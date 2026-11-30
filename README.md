@@ -529,7 +529,12 @@ node src/main.js xprobe             # 只验证 X 侧
 - 单测使用 `provider: "file"` + 本地 JSON 推文源，不碰网络；
 - 调样式时先 `--dry-run` 看 Markdown，再用 `send-test --group <小群>` 看实际渲染，别直接发大群；
 - X 改版导致 `queryId` 失效时，程序会自动重新抓取并写入 `state.json.xgraphql.json`，
-  日志会打印 `已刷新 X 的 GraphQL queryId`。
+  日志会打印 `已刷新 X 的 GraphQL queryId`；
+- 抓不到（X 现在对未登录态只发 `x-web` 壳页，首页里已经没有 `responsive-web/client-web/*.js`）时，
+  会退回 `src/xgraphql.js` 里的 `BUILTIN_QUERY_IDS` 兜底表，日志提示
+  `改用内置兜底表`。这张表最近验证于 2026-11-30；
+  X 真的轮换了 queryId 时会报 `X 可能已轮换 queryId`，届时更新这张表或在
+  `config.net.xGraphqlIds` 里直接指定即可。
 
 ---
 
