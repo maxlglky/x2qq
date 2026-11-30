@@ -21,6 +21,7 @@ import {
   pickOwnAvatar,
   extractPhotoTags,
   extractCardLink,
+  extractEntityHashtags,
   userInfo,
   xTweetToItem,
   isOwnTimelineItem,
@@ -1688,6 +1689,64 @@ test('推广判定只看主推正文，引用和父推不参与', () => {
   assert.equal(poller.promoSourceText(null, tweet), '（时间线里的原始文本）');
   // 都没有就给空串
   assert.equal(poller.promoSourceText(null, null), '');
+});
+
+test('标签边界和 X 一致：数字开头的 #17公開されました 不算标签', () => {
+  // X 的 entities 里只有 #前島亜美、#あみラボ
+  assert.deepEqual(extractHashtags('11月回#17公開されました📢📢\n\n#前島亜美\n#あみラボ'), [
+    '前島亜美',
+    'あみラボ',
+  ]);
+
+  const cfg = baseConfig();
+  const tweet = {
+    id: 'x:3',
+    link: 'https://x.com/a/status/3',
+    text: '11月回#17公開されました📢📢\n\n#前島亜美\n#あみラボ',
+    author: '【番組公式】前島亜美のAMILAB.',
+    published: new Date('2026-11-29T10:36:00Z'),
+    images: [],
+    isReply: false,
+    isRetweet: false,
+  };
+
+  // 有 X entities 时以它为准
+  const card = formatTweetMarkdown(tweet, cfg, { hashtags: ['前島亜美', 'あみラボ'] });
+  assert.match(card, /^11月回#17公開されました/m, '#17… 保持纯文本');
+  assert.doesNotMatch(card, /\[#17公開/);
+  assert.match(card, /\[#前島亜美\]\(https:\/\/x\.com\/hashtag\//);
+  assert.match(card, /\[#あみラボ\]\(https:\/\/x\.com\/hashtag\//);
+
+  // 没有 entities 时退回正则，也不能把 #17… 当标签
+  const fallback = formatTweetMarkdown(tweet, cfg, {});
+  assert.doesNotMatch(fallback, /\[#17公開/);
+  assert.match(fallback, /\[#前島亜美\]/);
+
+  // 转推：标签要从被转推那条取
+  const wrapped = {
+    tweet_results: {
+      result: {
+        __typename: 'Tweet',
+        rest_id: '1',
+        legacy: {
+          full_text: 'RT @AmilabNiconico: 番組のお知らせ',
+          entities: { user_mentions: [{ screen_name: 'AmilabNiconico' }] },
+          retweeted_status_result: {
+            result: {
+              __typename: 'Tweet',
+              legacy: {
+                full_text: '#前島亜美\n#あみラボ',
+                entities: { hashtags: [{ text: '前島亜美' }, { text: 'あみラボ' }] },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  assert.deepEqual(extractEntityHashtags(wrapped), ['前島亜美', 'あみラボ']);
+  // 没有 entities 时返回空数组，让渲染层退回正则
+  assert.deepEqual(extractEntityHashtags({ legacy: { full_text: 'x' } }), []);
 });
 
 test('页脚时间是「日期，时间」格式（全角逗号）', () => {

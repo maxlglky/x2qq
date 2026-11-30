@@ -428,6 +428,21 @@ export function extractPhotoTags(media = []) {
  * 结构：card.legacy.binding_values[] = [{ key, value: { string_value } | { image_value } }]
  * 图片优先取原图，其次大图，最后缩略图。
  */
+/**
+ * 从 X 的 entities 里取「官方认定的标签」。
+ * 比正则可靠：像 `11月回#17公開されました` 这种开头是数字的，X 不算标签，
+ * 这里也就不会把后半句吞进链接。转推要看被转推那条的 entities。
+ */
+export function extractEntityHashtags(result) {
+  let node = result?.tweet_results?.result || result;
+  if (node?.__typename === 'TweetWithVisibilityResults' && node.tweet) node = node.tweet;
+  const inner = node?.legacy?.retweeted_status_result?.result;
+  const target = inner?.tweet || inner || node;
+  return (target?.legacy?.entities?.hashtags || [])
+    .map((h) => String(h?.text || '').trim())
+    .filter(Boolean);
+}
+
 export function extractCardLink(result) {
   const values = result?.card?.legacy?.binding_values || [];
   if (!values.length) return null;

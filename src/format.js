@@ -76,9 +76,11 @@ const URL_RE = /https?:\/\/[^\s<>()（）「」]+/g;
 const ARTICLE_EXCERPT_CHARS = 200;
 const MENTION_RE = /(?<![\w@])@([A-Za-z0-9_]{1,15})(?![\w@])/g;
 // X 的标签可以用中文/假名/数字/下划线，碰到空白、标点、emoji 就结束
-const HASHTAG_RE = /(?<![\w#@])#([\p{L}\p{N}_]{1,80})/gu;
+// X 的标签首字符不能是数字（`11月回#17公開されました` 里的 #17… 不算标签），
+// 所以这里也要求首位是字母/汉字/假名/下划线
+const HASHTAG_RE = /(?<![\w#@])#([\p{L}_][\p{L}\p{N}_]{0,79})/gu;
 // 兜底用：要求标签前后都是边界，避免把后面紧贴的汉字一起吞进链接
-const HASHTAG_BOUNDARY_RE = /(?<![\w#@])#([\p{L}\p{N}_]{1,40})(?![\p{L}\p{N}_])/gu;
+const HASHTAG_BOUNDARY_RE = /(?<![\w#@])#([\p{L}_][\p{L}\p{N}_]{0,39})(?![\p{L}\p{N}_])/gu;
 
 /**
  * 把正文里的 @某人 变成和 X 一样的可点击链接（只看提及，不看标签）。
@@ -354,10 +356,15 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
   if (isReplyLike) bodyText = stripLeadingMentions(bodyText);
   if (bodyText) {
     // 标签边界取原文的：译文常把标签后面的空格吃掉，只看译文会把整句吞进链接
+    // 标签边界优先用 X 自己的 entities（ctx.hashtags），拿不到才退回正则
+    const bodyHashtags =
+      Array.isArray(ctx.hashtags) && ctx.hashtags.length
+        ? ctx.hashtags
+        : extractHashtags(originalBody);
     lines.push(
       escapeMarkdownText(
         linkifyEntities(bodyText, {
-          hashtags: extractHashtags(originalBody),
+          hashtags: bodyHashtags,
           longUrlChars: cfg.forward.longUrlChars,
         }),
       ),

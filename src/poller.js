@@ -4,6 +4,7 @@ import {
   XCookieClient,
   extractArticle,
   extractCardLink,
+  extractEntityHashtags,
   extractPhotoTags,
   fetchXCookie,
   userInfo,
@@ -99,7 +100,7 @@ export class Poller {
    */
   async fetchTweetExtras(acfg, tweetId) {
     const id = String(tweetId || '').replace(/^x:/, '');
-    const empty = { photoTags: [], card: null, article: null, verified: null };
+    const empty = { photoTags: [], card: null, article: null, verified: null, hashtags: [] };
     if (!id) return empty;
     if (this.photoTagCache.has(id)) return this.photoTagCache.get(id);
     try {
@@ -121,6 +122,8 @@ export class Poller {
         card: extractCardLink(result),
         article: extractArticle(result),
         verified: userRes ? userInfo(userRes).verified : null,
+        // X 官方认定的标签（比正则准，见 extractEntityHashtags）
+        hashtags: extractEntityHashtags(result),
       };
       if (this.photoTagCache.size > 500) this.photoTagCache.clear();
       this.photoTagCache.set(id, extras);
@@ -654,6 +657,7 @@ export class Poller {
                   translateBy: group.translate ? translateBy : '',
                   photoTags: mainPhotoTags,
                   cardSource,
+                  hashtags: extras.hashtags,
                 }),
               arkBuilder: (imageUrl) => buildArkCard(tweet, acfg, imageUrl),
             },
@@ -876,6 +880,7 @@ export class Poller {
           translateBy,
           photoTags: mainPhotoTags,
           cardSource,
+          hashtags: extras.hashtags,
         }),
       arkBuilder: (imageUrl) => buildArkCard(tweet, acfg, imageUrl),
     });
