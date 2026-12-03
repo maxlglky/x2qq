@@ -35,7 +35,13 @@ import {
   translateConfig,
   translateWithApi,
 } from '../src/translate.js';
-import { formatFooterTime, originalImageUrl, videoFileName } from '../src/util.js';
+import {
+  formatFooterTime,
+  imageDimensions,
+  originalImageUrl,
+  truncate,
+  videoFileName,
+} from '../src/util.js';
 import {
   formatTweet,
   formatTweetMarkdown,
@@ -281,6 +287,8 @@ test('发送图片：先上传 file_info 再发 msg_type=7', async () => {
       qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
     });
     const qq = new QQClient(cfg, captureLogger());
+    // 不让单元测试依赖外网：下载失败就走「URL 上传」那条路径（mock 会返回 file_info）
+    qq.downloadImage = async () => null;
     const result = await qq.deliver('GROUP_B', 'hello', ['https://pbs.twimg.com/media/x.jpg'], {
       sendImages: true,
       maxImages: 1,
@@ -309,6 +317,8 @@ test('图片单独发消息：卡片 1 条 + 图片 N 条，msg_seq 接着排且
       qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
     });
     const qq = new QQClient(cfg, captureLogger());
+    // 单元测试不依赖外网：下载失败 → 走 URL 上传（mock 返回 file_info）
+    qq.downloadImage = async () => null;
     let cardText = '';
     const result = await qq.deliver('GROUP_M', 'text', [], {
       sendImages: true,
@@ -2477,4 +2487,272 @@ test('素材缓存带有效期：过期后重新上传，不再引用已失效�
   assert.equal(uploaded, before + 1);
 
   await new Promise((r) => server.close(r));
+});
+
+test('转推判定不再误伤本人写的「RT 请求」', () => {
+  // 日文推文里常见「RTお願いします」「RTした人の中から抽選で」，
+  // 旧的 /^RT\b/ 把「T 后面跟日文」也算成词边界，整条被当成转推
+  for (const text of [
+    'RTお願いします！',
+    'RT＆フォローお願いします🐥',
+    'RTした人の中から抽選でプレゼント！',
+    'RTしてくれた人ありがとう',
+  ]) {
+    const t = toTweet({ id: 'x:1', text, link: 'https://x.com/a/status/1' }, {});
+    assert.equal(t.isRetweet, false, `不该判成转推: ${text}`);
+  }
+  // 真正的转推写法仍然要认
+  assert.equal(
+    toTweet({ id: 'x:2', text: 'RT @someone: こんにちは', link: 'https://x.com/a/status/2' }, {}).isRetweet,
+    true,
+  );
+  assert.equal(
+    toTweet({ id: 'x:3', title: 'RT by @fan: 好想去现场', link: 'https://x.com/other/status/3' }, {}).isRetweet,
+    true,
+  );
+  // provider 明确说了就以它为准
+  assert.equal(
+    toTweet(
+      {
+        id: 'x:4',
+        title: 'RT by @fan: 好想去现场',
+        text: 'RT @fan: 好想去现场',
+        link: 'https://x.com/a/status/4',
+        isRetweet: false,
+      },
+      {},
+    ).isRetweet,
+    false,
+  );
+});
+
+test('回复判定只认行首的「Replying to / 回复 @」，正文中间出现不算', () => {
+  for (const text of [
+    '谢谢回复 @yunachan_akb48！',
+    'In reply to your question, yes!',
+    '今日も楽しかった',
+  ]) {
+    assert.equal(
+      toTweet({ id: 'x:1', text, link: 'https://x.com/a/status/1' }, {}).isReply,
+      false,
+      text,
+    );
+  }
+  assert.equal(
+    toTweet({ id: 'x:2', text: 'Replying to @someone: 谢谢！', link: 'https://x.com/a/status/2' }, {})
+      .isReply,
+    true,
+  );
+  // provider 明确说不是回复时，不能被正文里的词句翻案
+  assert.equal(
+    toTweet(
+      { id: 'x:3', text: '谢谢回复 @yunachan_akb48', link: 'https://x.com/a/status/3', isReply: false },
+      {},
+    ).isReply,
+    false,
+  );
+});
+
+test('长链接里成对的括号（维基百科）不会被截断', () => {
+  const out = linkifyEntities('詳細はこちら https://ja.wikipedia.org/wiki/前島亜美_(声優) です', {
+    longUrlChars: 25,
+  });
+  assert.match(out, /\[ja\.wikipedia\.org\/…\]\(https:\/\/ja\.wikipedia\.org\/wiki\/前島亜美_\(声優\)\)/);
+  // 中文句号也不能被吞进链接
+  assert.equal(
+    shortenLongUrls('https://example.com。よろしく', 10),
+    '[example.com](https://example.com)。よろしく',
+  );
+});
+
+test('JPEG 段间填充字节 FF FF 不影响宽高解析；截断不切半个 emoji', () => {
+  // SOF0：精度 8、高 0x02D0(720)、宽 0x0500(1280)
+  const sof = Buffer.from([
+    0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0xd0, 0x05, 0x00, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11,
+    0x00,
+  ]);
+  const plain = Buffer.concat([Buffer.from([0xff, 0xd8]), sof, Buffer.alloc(16)]);
+  assert.deepEqual(imageDimensions(plain), { width: 1280, height: 720 });
+  const padded = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xff]), sof, Buffer.alloc(16)]);
+  assert.deepEqual(imageDimensions(padded), { width: 1280, height: 720 }, 'FF 填充字节要跳过');
+
+  const lone = (s) =>
+    /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(s);
+  assert.equal(lone(truncate('🌈'.repeat(12), 10).slice(0, -1)), false, '截断后不能留下半个 emoji');
+  assert.equal(
+    lone(videoFileName('🌈'.repeat(60), new Date('2026-11-19T14:15:00Z'), 'Asia/Shanghai')),
+    false,
+  );
+});
+
+test('所有会话都关了「回复」时不调大模型翻译，也不再上传素材', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-'));
+  const feed = join(dir, 'feed.json');
+  await writeFile(
+    feed,
+    JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      items: [
+        {
+          id: 'h1',
+          link: 'https://x.com/yunachan_akb48/status/1234567890',
+          title: '@someone 谢谢',
+          published: '2026-11-20T12:00:00.000Z',
+          isReply: true,
+        },
+      ],
+    }),
+    'utf8',
+  );
+
+  const calls = [];
+  const { server, port } = await startMockQq((url) => calls.push(url));
+  try {
+    const cfg = baseConfig({
+      file: feed,
+      x: { includeReplies: true }, // 要能收集到回复推文，才谈得上「开关挡下」
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', sendImages: false },
+    });
+    cfg.translate = {
+      provider: 'api',
+      api: { displayName: '大肥鱼', model: 'm', baseUrl: 'https://t', apiKey: 'k' },
+    };
+    const store = new Store(join(dir, 'state.json'));
+    await store.load();
+    store.addGroup('GROUP_ON', { enabled: true });
+    store.setItemFlag('GROUP_ON', 'default', 'replies', false); // 关掉回复转发
+    store.setTranslate('GROUP_ON', true);
+
+    const poller = new Poller({
+      cfg,
+      qq: new QQClient(cfg, captureLogger()),
+      store,
+      logger: captureLogger(),
+      request,
+    });
+    let translateCalls = 0;
+    poller.translateBody = async () => {
+      translateCalls += 1;
+      return { text: '译文', by: '大肥鱼' };
+    };
+    const r = await poller.tick();
+
+    assert.equal(r.sent, 0, '会话关了回复转发就不该发');
+    assert.equal(translateCalls, 0, '被开关挡下的推文不该消耗翻译额度');
+    assert.equal(calls.filter((u) => u.includes('/messages')).length, 0);
+    assert.equal(store.hasSeen('default|x:1234567890'), true, '要标记已读，避免每轮重复判断');
+  } finally {
+    server.close();
+  }
+});
+
+test('有其它会话订阅时，/订阅 不能把整批推文标记已读', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-'));
+  const feed = join(dir, 'feed.json');
+  const now = Date.now();
+  const iso = (ms) => new Date(now - ms).toISOString();
+  await writeFile(
+    feed,
+    JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      items: [
+        // file provider 用的是「已归一化 item」，链接字段是 link（不是 JSONFeed 的 url）
+        { id: 'h1', link: 'https://x.com/yunachan_akb48/status/1001', title: 'A', published: iso(10 * 60_000) },
+        { id: 'h2', link: 'https://x.com/yunachan_akb48/status/1002', title: 'B', published: iso(20 * 60_000) },
+      ],
+    }),
+    'utf8',
+  );
+
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const cfg = baseConfig({
+      file: feed,
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', maxPushAgeHours: 6, sendImages: false },
+    });
+    const store = new Store(join(dir, 'state.json'));
+    await store.load();
+    store.addGroup('GROUP_OLD', { enabled: true }); // 老会话，还有存量没推
+    store.addGroup('GROUP_NEW', { enabled: true });
+    const poller = new Poller({
+      cfg,
+      qq: new QQClient(cfg, captureLogger()),
+      store,
+      logger: captureLogger(),
+      request,
+    });
+    poller.sendTweetToGroup = async () => ({ text: true });
+
+    await poller.subscribeGreet({ key: 'default', ...cfg.x }, 'GROUP_NEW');
+
+    // GROUP_OLD 还有没推完的存量：不能被 GROUP_NEW 的订阅动作标记已读
+    assert.equal(store.hasSeen('default|x:1001'), false, '10 分钟前的推文不该被全局标记已读');
+    assert.equal(store.hasSeen('default|x:1002'), false, '20 分钟前的推文不该被全局标记已读');
+
+    // 只有一个订阅方时，才按老行为整批标记（避免新群被历史刷屏）
+    const solo = new Store(join(dir, 'solo.json'));
+    await solo.load();
+    solo.addGroup('ONLY', { enabled: true });
+    const poller2 = new Poller({
+      cfg,
+      qq: new QQClient(cfg, captureLogger()),
+      store: solo,
+      logger: captureLogger(),
+      request,
+    });
+    poller2.sendTweetToGroup = async () => ({ text: true });
+    await poller2.subscribeGreet({ key: 'default', ...cfg.x }, 'ONLY');
+    assert.equal(solo.hasSeen('default|x:1001'), true, '唯一订阅方时仍然整批标记已读');
+  } finally {
+    server.close();
+  }
+});
+
+test('被动回复额度用完时不再下载/上传视频', async () => {
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const cfg = baseConfig({
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', sendImages: true, maxImages: 6, maxVideoMB: 200 },
+    });
+    const qq = new QQClient(cfg, captureLogger());
+    let uploads = 0;
+    qq.downloadImage = async () => ({ buffer: Buffer.from('img'), name: 'a.jpg' });
+    qq.uploadGroupImageBuffer = async () => 'FILE_IMG';
+    qq.uploadGroupFileBuffer = async () => {
+      uploads += 1;
+      return 'FILE_VIDEO';
+    };
+    qq.sendGroupMarkdown = async () => {};
+    qq.sendGroupMedia = async () => {};
+
+    const photos = Array.from({ length: 6 }, (_, i) => ({
+      url: `https://pbs.twimg.com/media/${i}.jpg`,
+    }));
+    const r = await qq.deliver('GROUP', 'text', [], {
+      replyTo: { msgId: 'm1', seq: 1 },
+      style: 'markdown',
+      sendImages: true,
+      markdownImage: false, // 不内嵌 → 图片走图片消息，最多 4 张（卡片占 1 条）
+      photos,
+      maxImages: 6,
+      videos: [
+        {
+          url: 'https://video.twimg.com/v.mp4',
+          variants: [{ url: 'https://video.twimg.com/v.mp4', bitrate: 0 }],
+        },
+      ],
+      markdownBuilder: () => '# card',
+    });
+
+    // 卡片 1 条 + 图片 4 条 = 5 条，被动回复额度刚好用完 → 视频必须直接跳过
+    assert.equal(uploads, 0, '额度已满时不该再上传视频');
+    assert.equal(r.videos || 0, 0, '没发出去就不能计成已发送视频');
+    assert.equal(r.videosSkipped, 1, '要记录被跳过的视频数量');
+    assert.equal(r.images, 4);
+  } finally {
+    server.close();
+  }
 });

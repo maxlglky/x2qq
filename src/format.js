@@ -1,4 +1,4 @@
-import { formatFooterTime, formatShortTime, truncate } from './util.js';
+import { dropLoneSurrogate, formatFooterTime, formatShortTime, truncate } from './util.js';
 import { stripLeadingMentions } from './tweet.js';
 
 /**
@@ -71,7 +71,13 @@ export function buildArkCard(tweet, cfg, imageUrl) {
   };
 }
 
-const URL_RE = /https?:\/\/[^\s<>()（）「」]+/g;
+/**
+ * 链接的正则。URL 里可以带一层成对的括号（维基百科的 `…_(声優)` 很常见），
+ * 所以不能简单地把 ( ) 排除掉 —— 那样链接会在括号前被截断，
+ * 折叠成「域名/…」之后点开就是坏链接。中文标点不算链接的一部分。
+ */
+const URL_CHAR = "[^\\s<>()（）「」『』【】《》\"'，。、；：！？]";
+const URL_RE = new RegExp(`https?:\\/\\/${URL_CHAR}+(?:\\(${URL_CHAR}*\\)${URL_CHAR}*)*`, 'g');
 /** 引用 X 长文时，块内最多展示摘要的前多少字 */
 const ARTICLE_EXCERPT_CHARS = 200;
 const MENTION_RE = /(?<![\w@])@([A-Za-z0-9_]{1,15})(?![\w@])/g;
@@ -138,7 +144,8 @@ export function truncateMarkdown(text, max) {
     const prevLine = cut.lastIndexOf('\n');
     cut = prevLine > 0 ? cut.slice(0, prevLine) : cut.slice(0, open);
   }
-  return `${cut.trimEnd()}…`;
+  // 切在半个 emoji 上会留下乱码，去掉末尾孤立的代理项
+  return `${dropLoneSurrogate(cut.trimEnd())}…`;
 }
 /**
  * 长链接的显示文字：`idol-afterschool.com/…`（只留域名 + 省略号，点开还是原链接）。

@@ -15,6 +15,8 @@ const OP = {
 export const INTENTS_GROUP_AND_C2C = 1 << 25;
 
 const HANDSHAKE_TIMEOUT_MS = 25_000;
+/** 连接维持这么久才算「稳定」，退避计时器才清零。 */
+const STABLE_SESSION_MS = 5 * 60_000;
 
 /**
  * 监听 QQ 网关事件，自动收集机器人所在群的 group_openid。
@@ -57,14 +59,17 @@ export class GroupWatcher {
   async run() {
     let attempt = 0;
     while (!this.stopped) {
+      const startedAt = Date.now();
       try {
         await this.connectOnce();
-        attempt = 0;
       } catch (err) {
         if (this.stopped) break;
         this.logger.warn(`群事件监听中断: ${err.message}`);
       }
       if (this.stopped) break;
+      // 只有「连上之后稳定跑了一段时间」才把退避清零。
+      // 以前 connectOnce 一返回就清零，遇到「连上立刻被踢」会在 1s 间隔里反复重连。
+      if (Date.now() - startedAt >= STABLE_SESSION_MS) attempt = 0;
       attempt = Math.min(attempt + 1, 6);
       await sleep(Math.min(30_000, 1000 * 2 ** (attempt - 1)));
     }
@@ -192,7 +197,11 @@ export class GroupWatcher {
         break;
       case 'GROUP_ADD_ROBOT':
         this.logger.info(`机器人被加入群: ${d.group_openid}`);
-        this.onAdd(d.group_openid, { source: 'GROUP_ADD_ROBOT' });
+        // 回调里要读写 state.json，抛错会变成 unhandledRejection（Node 默认直接退出进程），
+        // 这里统一兜住，别让「登记入群」失败把整个机器人带崩
+        Promise.resolve(this.onAdd(d.group_openid, { source: 'GROUP_ADD_ROBOT' })).catch((err) =>
+          this.logger.error(`处理入群事件失败: ${err.message}`),
+        );
         break;
       case 'GROUP_AT_MESSAGE_CREATE':
       case 'GROUP_MESSAGE_CREATE':
@@ -218,7 +227,9 @@ export class GroupWatcher {
         break;
       case 'GROUP_DEL_ROBOT':
         this.logger.info(`机器人被移出群: ${d.group_openid}`);
-        this.onRemove(d.group_openid);
+        Promise.resolve(this.onRemove(d.group_openid)).catch((err) =>
+          this.logger.error(`处理移出群事件失败: ${err.message}`),
+        );
         break;
       default:
         this.logger.info(`网关事件: ${type}`);

@@ -1026,6 +1026,14 @@ export class QQClient {
 
         // 视频：Markdown 不能内嵌，单独作为视频消息发送
         const sendVideo = async (video) => {
+          // 先占被动回复的序号再下载：被动回复最多 5 条，额度用完就发不出去了。
+          // 以前是先下载 + 上传（可能上百 MB）最后才发现没额度，白耗流量和时间。
+          const extra = nextExtra();
+          if (!extra) {
+            result.videosSkipped = (result.videosSkipped || 0) + 1;
+            this.logger.warn('被动回复条数已用完，视频没能发出（不算发送成功）');
+            return;
+          }
           const pick = this.pickVideoVariant(video, opts.maxVideoMB);
           if (!pick?.url) throw new Error('没有可用的视频地址');
           if (pick.note) this.logger.info(`视频选档：${pick.note}`);
@@ -1041,8 +1049,7 @@ export class QQClient {
           // 文件名用「昵称 日期 时间」，由上层算好放进 video.fileName
           const fileName = video.fileName || local.name;
           const info = await this.uploadGroupFileBuffer(groupOpenid, local.buffer, fileName, 2);
-          const extra = nextExtra();
-          if (extra) await this.sendGroupMedia(groupOpenid, info, '🎬 视频', extra);
+          await this.sendGroupMedia(groupOpenid, info, '🎬 视频', extra);
           result.videos = (result.videos || 0) + 1;
         };
 

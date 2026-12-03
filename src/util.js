@@ -98,10 +98,29 @@ export async function writeJsonAtomic(file, value) {
   await rename(tmp, file);
 }
 
+/**
+ * 去掉末尾孤立的代理项。`slice` / `substring` 是按 UTF-16 码元切的，
+ * 切在 emoji（代理对）中间会留下半个字符，QQ 那边显示成 `�`。
+ */
+export function dropLoneSurrogate(text) {
+  const str = String(text ?? '');
+  if (!str) return str;
+  const last = str.charCodeAt(str.length - 1);
+  // 末尾是高代理项：后面没有低代理项跟它配对，一定是半个字符
+  if (last >= 0xd800 && last <= 0xdbff) return str.slice(0, -1);
+  // 末尾是低代理项：要看前一位是不是它的高代理项，配成对就是正常 emoji，不能删
+  if (last >= 0xdc00 && last <= 0xdfff) {
+    const prev = str.charCodeAt(str.length - 2);
+    if (!(prev >= 0xd800 && prev <= 0xdbff)) return str.slice(0, -1);
+  }
+  return str;
+}
+
 export function truncate(text, max) {
   if (typeof text !== 'string') return '';
   if (text.length <= max) return text;
-  return text.slice(0, max - 1) + '…';
+  // 末尾是 emoji 时少切一个，别把它砍成半个
+  return dropLoneSurrogate(text.slice(0, max - 1)) + '…';
 }
 
 const NAMED_ENTITIES = {
@@ -190,13 +209,14 @@ export function videoFileName(author, date, timeZone, fallback = '视频') {
   // 2026-11-19 22:15 → 2026-11-19 22-15
   const stamp = date ? formatLocalTime(date, timeZone).replace(/:/g, '-') : '';
   const base = [name || fallback, stamp].filter(Boolean).join(' ').trim();
-  const safe = base
-    .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
-    .replace(/\s+/g, ' ')
-    .replace(/^\.+/, '')
-    .trim()
-    .slice(0, 80)
-    .trim();
+  const safe = dropLoneSurrogate(
+    base
+      .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+      .replace(/\s+/g, ' ')
+      .replace(/^\.+/, '')
+      .trim()
+      .slice(0, 80),
+  ).trim();
   return `${safe || fallback}.mp4`;
 }
 
@@ -234,10 +254,23 @@ export function imageDimensions(buffer) {
           continue;
         }
         const marker = buffer[i + 1];
+        // 0xFF 是填充字节（段与段之间允许出现任意多个）：跳过继续找真正的标记
+        if (marker === 0xff) {
+          i += 1;
+          continue;
+        }
+        // 0xD8/0xD9（SOI/EOI）和 0x01 没有长度字段，直接往后走
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01) {
+          i += 2;
+          continue;
+        }
         const isSof =
           marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker);
         if (isSof) {
-          return { width: buffer.readUInt16BE(i + 7), height: buffer.readUInt16BE(i + 5) };
+          const height = buffer.readUInt16BE(i + 5);
+          const width = buffer.readUInt16BE(i + 7);
+          if (width && height) return { width, height };
+          break;
         }
         const len = buffer.readUInt16BE(i + 2);
         if (!len) break;

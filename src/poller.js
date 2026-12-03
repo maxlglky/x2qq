@@ -381,6 +381,23 @@ export class Poller {
       .filter((g) => !Array.isArray(g.accounts) || g.accounts.includes(key));
   }
 
+  /**
+   * 按会话级开关筛出「这条推文该发给哪些会话」。
+   * 抽出来是为了能在「下载素材 / 调大模型翻译」之前就筛掉——
+   * 所有会话都关了这个类型时，这条推文根本不需要做任何准备工作。
+   */
+  filterByItemFlags(groups, accountLabel, tweet) {
+    return groups.filter((g) => {
+      const flags = this.store?.getItemFlags?.(g.openid, accountLabel) || {
+        replies: true,
+        retweets: true,
+      };
+      if (tweet.isReply && !flags.replies) return false;
+      if (tweet.isRetweet && !flags.retweets) return false;
+      return true;
+    });
+  }
+
   seenKey(account, key) {
     return `${account.key || account.handle || 'default'}|${key}`;
   }
@@ -459,9 +476,6 @@ export class Poller {
       this.logger.debug(`[${label}] 没有订阅该账号的群`);
       return { fetched: collected.length, seeded: 0, sent: 0, groups: 0 };
     }
-    // 只有显式 /推广 关 的会话才需要过推广判定；没人需要就不去调大模型
-    const promoGroups = groups.filter((g) => this.store?.wantsPromoFilter?.(g.openid));
-
     // 陈旧推文过滤：停机一晚上再启动时，别把十几小时前的推当"新推"补发
     const maxPushAgeHours = acfg.forward.maxPushAgeHours ?? 6;
     const maxPushAgeMs = maxPushAgeHours * 3600_000;
@@ -502,6 +516,20 @@ export class Poller {
     let lastError = null;
 
     for (const { tweet, key } of batch) {
+      // 先按会话级开关（/回复、/转贴）筛一遍目标会话，再取详情。
+      // 这一步必须放在「取详情 / 下载图片 / 准备头像 / 调大模型翻译」之前：
+      // 以前是先做完所有准备工作、再在循环里逐条 `continue` 跳过，
+      // 结果「所有群都关了某类转发」时每条推文照样白跑一次 fxtwitter 请求、LLM 翻译和素材上传。
+      let targets = this.filterByItemFlags(groups, label, tweet);
+      if (!targets.length) {
+        this.store.markSeen(this.seenKey(account, key));
+        await this.store.save();
+        this.logger.debug(
+          `[${label}] ${key} 被所有会话的「回复/转贴」开关挡下，跳过且不再消耗翻译额度`,
+        );
+        continue;
+      }
+
       const statusId = (tweet.link || '').match(/status\/(\d+)/)?.[1] || tweet.id;
       const detail = await this.tweetDetail(statusId);
       const { displayTweet, repost } = resolveRepost(tweet, detail, acfg);
@@ -516,14 +544,17 @@ export class Poller {
 
       let anySuccess = false;
       let header = null;
+
       // 需要的话先问一次大模型：推广内容就不推（只推给没开过滤的会话）
-      let targets = groups;
-      if (promoGroups.length) {
+      const promoAmongTargets = targets.filter((g) =>
+        this.store?.wantsPromoFilter?.(g.openid),
+      );
+      if (promoAmongTargets.length) {
         const verdict = await this.checkPromo(acfg, this.promoSourceText(displayTweet, tweet));
         if (verdict.promo) {
-          targets = groups.filter((g) => !this.store?.wantsPromoFilter?.(g.openid));
+          targets = targets.filter((g) => !this.store?.wantsPromoFilter?.(g.openid));
           this.logger.info(
-            `[${label}] ${key} 判定为推广内容，跳过 ${promoGroups.length} 个开了「推广 关」的会话`,
+            `[${label}] ${key} 判定为推广内容，跳过 ${promoAmongTargets.length} 个开了「推广 关」的会话`,
           );
           if (!targets.length) {
             this.store.markSeen(this.seenKey(account, key));
@@ -532,6 +563,7 @@ export class Poller {
           }
         }
       }
+
       const extras = await this.fetchTweetExtras(acfg, detail?.id || statusId);
       const { photos, cardSource } = this.buildPhotos(detail, tweet, extras, acfg);
       const videos = this.nameVideos(
@@ -616,10 +648,6 @@ export class Poller {
       }
 
       for (const group of targets) {
-        const flags = this.store?.getItemFlags?.(group.openid, label) || { replies: true, retweets: true };
-        if (tweet.isReply && !flags.replies) continue;
-        if (tweet.isRetweet && !flags.retweets) continue;
-
         try {
           const replyContext = displayTweet?.isReply
             ? await this.buildReplyContext(displayTweet, acfg)
@@ -753,10 +781,28 @@ export class Poller {
       }
     }
 
-    for (const { key } of collected) this.store.markSeen(this.seenKey(account, key));
+    // 已读标记是「账号 × 推文」级别、所有会话共享的。
+    // 如果还有别的会话也订阅了这个账号，它们可能正有「留到下一轮」的存量没推完，
+    // 整批标记已读会让那些推文永远发不出去。所以只有「这是唯一订阅方」时才批量标记；
+    // 有别的会话时只把已经超出补发时限的标记掉（它们本来也会被 tick 跳过）。
+    const otherSubscribers = this.groupsFor(account).filter((g) => g.openid !== groupOpenid);
+    const maxPushAgeMs = (this.accountCfg(account).forward.maxPushAgeHours ?? 6) * 3600_000;
+    const now = Date.now();
+    let marked = 0;
+    for (const { tweet, key } of collected) {
+      const t = tweet.published?.getTime();
+      const stale = maxPushAgeMs > 0 && t && now - t > maxPushAgeMs;
+      if (otherSubscribers.length && !stale) continue;
+      if (this.store.markSeen(this.seenKey(account, key))) marked += 1;
+    }
     await this.store.save();
+    if (otherSubscribers.length) {
+      this.logger.debug(
+        `[${account.key}] 还有 ${otherSubscribers.length} 个会话订阅该账号，订阅时只标记了 ${marked} 条超时推文，避免吞掉其它会话的存量`,
+      );
+    }
     if (latest) this.pushRecent(latest.tweet);
-    return { delivered, total: collected.length, tweet: latest?.tweet || null };
+    return { delivered, total: collected.length, tweet: latest?.tweet || null, marked };
   }
 
   /** 把单条推文按当前卡片样式发给指定群（订阅欢迎、手动补推用）。 */

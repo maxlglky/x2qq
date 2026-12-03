@@ -145,7 +145,11 @@ export class XCookieClient {
       throw Object.assign(new Error('X 限流（429），稍后重试'), { code: 429 });
     }
     if (res.status !== 200) {
-      throw new Error(`X 接口返回 HTTP ${res.status}: ${res.text.slice(0, 160)}`);
+      // 带上 code：callGraphql 靠 code/消息判断「是不是 queryId 失效」，好触发刷新重试
+      throw Object.assign(
+        new Error(`X 接口返回 HTTP ${res.status}: ${res.text.slice(0, 160)}`),
+        { code: res.status },
+      );
     }
     try {
       return JSON.parse(res.text);
@@ -595,7 +599,9 @@ export function xTweetToItem(node, screenName) {
   // 敏感/年龄限制的推文会被包一层 TweetWithVisibilityResults，真实内容在 .tweet 里；
   // 不解包就会拿不到 legacy（正文、created_at 全空），最后被当成「刚发的」。
   if (tweet.__typename === 'TweetWithVisibilityResults' && tweet.tweet) tweet = tweet.tweet;
-  if (tweet.__typename === 'TweetTombstone') return null;
+  // 墓碑（被删/受限）和「不可用」条目都没有可用字段，直接丢掉，
+  // 别混进时间线变成「无正文、无时间」的条目
+  if (tweet.__typename === 'TweetTombstone' || tweet.__typename === 'TweetUnavailable') return null;
 
   const legacy = tweet.legacy || {};
   const user = userInfo(tweet.core?.user_results?.result || {});

@@ -169,10 +169,22 @@ function once(url, opts) {
       const chunks = [];
       let size = 0;
       let finished = false;
+      const cap = opts.maxBytes ?? MAX_BYTES;
+
+      // 有 Content-Length 时先判一次：超限的响应（比如 200MB 的视频）不必先把
+      // 整个字节流吃进内存再报错，直接掐断
+      const declared = Number(res.headers['content-length'] || 0);
+      if (declared && declared > cap) {
+        finished = true;
+        req.destroy(
+          new Error(`响应体过大（声明 ${Math.round(declared / 1024 / 1024)}MB > 上限 ${Math.round(cap / 1024 / 1024)}MB）`),
+        );
+        return;
+      }
 
       res.on('data', (chunk) => {
         size += chunk.length;
-        if (size > (opts.maxBytes ?? MAX_BYTES)) {
+        if (size > cap) {
           finished = true;
           req.destroy(new Error('响应体过大'));
           return;

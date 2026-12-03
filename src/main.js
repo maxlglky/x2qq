@@ -143,13 +143,17 @@ async function buildContext() {
   if (!Array.isArray(cfg.accounts) || !cfg.accounts.length) {
     cfg.accounts = [{ key: 'default', ...cfg.x }];
   }
-  // 老数据迁移：已开启但没有账号订阅的群，默认订阅第一个账号
+  // 老数据迁移：已开启但没有账号订阅的群，默认订阅第一个账号。
+  // 只有真的迁移过才写盘 —— CLI 每次启动都无谓重写 state.json，
+  // 会盖掉守护进程还没来得及保存的改动。
+  let migrated = false;
   for (const g of store.listGroups()) {
     if (!Array.isArray(g.accounts)) {
       g.accounts = g.enabled !== false ? [cfg.accounts[0].key] : [];
+      migrated = true;
     }
   }
-  await store.save();
+  if (migrated) await store.save();
 
   const qq = new QQClient(cfg, logger);
   const poller = new Poller({ cfg, qq, store, logger, request });
@@ -678,8 +682,22 @@ async function acquireSingleInstance(logger) {
         process.kill(prev.pid, 0);
         logger.error(`已有实例在运行 (pid=${prev.pid}，启动于 ${prev.startedAt})，本进程退出`);
         return null;
-      } catch {
-        /* 旧进程已不存在，接管 */
+      } catch (err) {
+        // 只有 ESRCH（找不到进程）才算旧进程已死。
+        // EPERM 恰恰说明进程**还在**，只是当前进程没权限发信号
+        // （例如守护进程以管理员身份启动、或跑在别的沙箱里），
+        // 以前这里 catch 掉全部错误，会误判成「已死」而启动第二个实例。
+        if (err.code === 'EPERM') {
+          logger.error(
+            `已有实例在运行 (pid=${prev.pid}，启动于 ${prev.startedAt})，本进程无权限确认但进程存在，本进程退出`,
+          );
+          return null;
+        }
+        if (err.code !== 'ESRCH') {
+          logger.warn(`判断旧实例状态失败（${err.code || err.message}），假定仍在运行`);
+          return null;
+        }
+        /* ESRCH：旧进程确实不在了，接管锁 */
       }
     }
   } catch {
@@ -1003,9 +1021,38 @@ async function cmdStatus() {
   return 0;
 }
 
+/**
+ * 守护进程是否在跑。命中时返回它的 pid 或描述。
+ * 注意 EPERM 也算「在跑」：只有 ESRCH 才是真的没有这个进程。
+ */
+async function runningInstancePid() {
+  try {
+    const prev = JSON.parse(await readFile(join(ROOT, '.run.lock'), 'utf8'));
+    if (!prev?.pid) return null;
+    try {
+      process.kill(prev.pid, 0);
+      return prev.pid;
+    } catch (err) {
+      return err.code === 'ESRCH' ? null : prev.pid;
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function cmdGroups(args) {
   const { store, logger } = await buildContext();
   const [action, openid] = args;
+
+  // 守护进程持有一份自己的 state.json 副本，它下一次保存会把这里的改动盖掉。
+  // 与其让用户以为改成功了、实际被覆盖，不如直接说清楚。
+  const daemonPid = await runningInstancePid();
+  if (daemonPid && ['add', 'enable', 'disable', 'remove'].includes(action)) {
+    logger.warn(
+      `检测到常驻进程正在运行 (pid=${daemonPid})：命令行改的群状态可能被它下一次保存覆盖。` +
+        '要让改动生效，请先停止守护进程再执行本命令，或在群里用指令（订阅/退订）修改。',
+    );
+  }
   if (action === 'add' && openid) {
     store.addGroup(openid, { source: 'manual', enabled: true });
     await store.save();
