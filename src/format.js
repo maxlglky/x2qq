@@ -78,6 +78,16 @@ export function buildArkCard(tweet, cfg, imageUrl) {
  */
 const URL_CHAR = "[^\\s<>()（）「」『』【】《》\"'，。、；：！？]";
 const URL_RE = new RegExp(`https?:\\/\\/${URL_CHAR}+(?:\\(${URL_CHAR}*\\)${URL_CHAR}*)*`, 'g');
+/**
+ * 不带协议的裸链接（`twitch.tv/fmg_`）。X 正文里很常见，客户端也会自动识别成链接。
+ * 只认「域名 + 至少一段路径/查询」，避免把 `Mr.Smith`、`e.g.` 这种普通文本当成链接。
+ */
+const BARE_URL_RE = new RegExp(
+  `(?<![\\w/.@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+` +
+    `(?:com|net|org|tv|jp|io|me|co|app|dev|gg|link|site|xyz|info|news|club|live|fm|to|cc|ly|be|ai|rs|run|tv)` +
+    `\\/${URL_CHAR}*(?:\\(${URL_CHAR}*\\)${URL_CHAR}*)*`,
+  'gi',
+);
 /** 引用 X 长文时，块内最多展示摘要的前多少字 */
 const ARTICLE_EXCERPT_CHARS = 200;
 const MENTION_RE = /(?<![\w@])@([A-Za-z0-9_]{1,15})(?![\w@])/g;
@@ -161,16 +171,29 @@ export function urlLinkLabel(url) {
   }
 }
 
+/** 给裸链接补上协议（`twitch.tv/x` → `https://twitch.tv/x`）。 */
+export function withScheme(url) {
+  const src = String(url || '').trim();
+  if (!src) return '';
+  return /^https?:\/\//i.test(src) ? src : `https://${src}`;
+}
+
+/** 长链接 → `[域名/…](完整链接)`；短链接原样返回。 */
+function maybeShorten(url, limit) {
+  if (!limit || limit <= 0) return url;
+  return url.length > limit ? `[${urlLinkLabel(withScheme(url))}](${withScheme(url)})` : url;
+}
+
 /**
  * 超长链接改成 Markdown 跳转链接，避免整条 URL 把卡片撑爆。
  * `maxChars` 为 0/未配置时不处理。
+ * 注意：这里只处理「带协议」的链接。裸链接（twitch.tv/xxx）由 linkifyEntities 统一处理，
+ * 在这里一起做会重复包裹（`[label](url)` 里的 `域名/路径` 又被当成裸链接再包一层）。
  */
 export function shortenLongUrls(text, maxChars) {
   const limit = Number(maxChars);
   if (!limit || limit <= 0) return String(text || '');
-  return String(text || '').replace(URL_RE, (url) =>
-    url.length > limit ? `[${urlLinkLabel(url)}](${url})` : url,
-  );
+  return String(text || '').replace(URL_RE, (url) => maybeShorten(url, limit));
 }
 
 /**
@@ -232,7 +255,10 @@ export function linkifyEntities(text, options = {}) {
   const limit = Number(options.longUrlChars);
   const hasEntities = src.includes('@') || src.includes('#');
   const hasLongUrl = limit > 0 && /https?:\/\//i.test(src);
-  if (!hasEntities && !hasLongUrl) return src;
+  // 没有实体、也没有超长链接时，仍然要处理裸链接（否则 `twitch.tv/xxx` 点不开）
+  const hasBareUrl = BARE_URL_RE.test(src);
+  BARE_URL_RE.lastIndex = 0; // test 带 g 会记住位置，复位后再交给 replace
+  if (!hasEntities && !hasLongUrl && !hasBareUrl) return src;
 
   const urls = [];
   const masked = src.replace(URL_RE, (m) => {
@@ -282,9 +308,29 @@ export function linkifyEntities(text, options = {}) {
   });
   withTags = withFallback.replace(/\u0001(\d+)\u0001/g, (_m, i) => guarded[Number(i)] ?? '');
 
-  return withTags.replace(/\u0000(\d+)\u0000/g, (_m, i) =>
-    shortenLongUrls(urls[Number(i)] ?? '', limit),
-  );
+  // 裸链接（twitch.tv/xxx、example.com/path）也变成可点击链接，和 X 客户端一致。
+  // 顺序很重要：先让带协议的链接（可能已被折叠成 `[域名/…](url)`）占位，
+  // 再处理剩下的裸链接，最后一次性还原——否则 `[label](url)` 里的 `域名/…` 会被当成裸链接再包一层。
+  const protectedParts = [];
+  const mask = (m) => {
+    protectedParts.push(m);
+    return `\u0002${protectedParts.length - 1}\u0002`;
+  };
+  // 已折叠的长链接（含 label 与完整 url）必须先保护，否则 url 里带括号时会拆坏
+  const maskedFinal = withTags
+    .replace(/\[[^\]\n]*\]\((?:\((?:[^()\s]|\([^()\s]*\))*\)|[^()\s])*\)/g, mask)
+    .replace(/\u0000(\d+)\u0000/g, (_m, i) => mask(shortenLongUrls(urls[Number(i)] ?? '', limit)));
+  const withBare = maskedFinal.replace(BARE_URL_RE, (url) => {
+    const full = withScheme(url);
+    const shown = limit > 0 && url.length > limit ? urlLinkLabel(full) : url;
+    return `[${shown}](${full})`;
+  });
+  // 一次性还原（可能嵌套，循环几次直到没有占位符）
+  let out = withBare;
+  for (let round = 0; round < 5 && /\u0002\d+\u0002/.test(out); round += 1) {
+    out = out.replace(/\u0002(\d+)\u0002/g, (_m, i) => protectedParts[Number(i)] ?? '');
+  }
+  return out;
 }
 
 // 只由「横线类字符」组成的行会被当成分隔线（`---`），还会把**上一行**变成标题。

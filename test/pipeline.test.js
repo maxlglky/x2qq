@@ -1075,6 +1075,41 @@ test('翻译标记：大模型显示模型名，X 保持「由X自动翻译」',
   assert.match(legacy, /由X自动翻译/);
 });
 
+test('不带协议的裸链接（twitch.tv/xxx）也变成可点击链接', () => {
+  const cfg = baseConfig();
+  // 短裸链接：原样显示、点开补上 https
+  assert.equal(
+    linkifyEntities('twitch.tv/fmg_', { longUrlChars: 25 }),
+    '[twitch.tv/fmg_](https://twitch.tv/fmg_)',
+  );
+  // 一行的三行裸链接都能转
+  const card = formatTweetMarkdown(
+    {
+      id: 'x:9',
+      link: 'https://x.com/a/status/9',
+      text: 'English:\ntwitch.tv/pgl\nArabic:\ntwitch.tv/ires\ntwitch.tv/fmg_',
+      author: 'Falcons CS',
+      published: new Date('2026-12-05T10:55:00Z'),
+      images: [],
+      isReply: false,
+      isRetweet: false,
+    },
+    cfg,
+    {},
+  );
+  assert.match(card, /\[twitch\.tv\/pgl\]\(https:\/\/twitch\.tv\/pgl\)/);
+  assert.match(card, /\[twitch\.tv\/ires\]\(https:\/\/twitch\.tv\/ires\)/);
+  assert.match(card, /\[twitch\.tv\/fmg_\]\(https:\/\/twitch\.tv\/fmg_\)/);
+  // 长裸链接同样折叠
+  assert.equal(
+    linkifyEntities('看 idol-afterschool.com/news/19004?utm=x', { longUrlChars: 25 }),
+    '看 [idol-afterschool.com/…](https://idol-afterschool.com/news/19004?utm=x)',
+  );
+  // 普通文本不能被误判：句点后跟小写、版本号、缩写
+  assert.equal(linkifyEntities('Mr.Smith said e.g. hello', { longUrlChars: 25 }), 'Mr.Smith said e.g. hello');
+  assert.equal(linkifyEntities('Version 1.2.3 is out', { longUrlChars: 25 }), 'Version 1.2.3 is out');
+});
+
 test('超长链接改成「域名/…」的跳转链接，阈值可配', () => {
   const long = 'https://idol-afterschool.com/news/19004?utm_source=twitter&utm_medium=social';
   const short = 'https://t.co/AbCdEf1234';
