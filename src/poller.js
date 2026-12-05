@@ -417,6 +417,9 @@ export class Poller {
     this.accountFailures ||= new Map();
     for (const account of this.accounts()) {
       const label = account.key || account.handle || 'default';
+      // 内部（已读记录 / 开关 / 失败计数）一律用 key，日志统一显示 handle，
+      // 日志里两种写法混着出现（[flc] 和 [TeamFalconsCS2]）排查时分不清是哪个账号
+      const logName = account.handle || label;
       try {
         if (!firstAccount && staggerMs) {
           await sleep(Math.floor(Math.random() * staggerMs));
@@ -439,10 +442,10 @@ export class Poller {
         // 单次失败多半是代理抖动（已自动重试过），连续失败才算真出问题
         if (times === 1) {
           this.logger.warn(
-            `账号 ${label} 本轮拉取失败（${err.message}），下一轮会自动再试；连续失败 3 次以上再排查网络/cookie`,
+            `账号 ${logName} 本轮拉取失败（${err.message}），下一轮会自动再试；连续失败 3 次以上再排查网络/cookie`,
           );
         } else {
-          this.logger.error(`账号 ${label} 连续 ${times} 轮拉取失败: ${err.message}`);
+          this.logger.error(`账号 ${logName} 连续 ${times} 轮拉取失败: ${err.message}`);
         }
       }
     }
@@ -454,26 +457,28 @@ export class Poller {
   async tickAccount(account, { seed = false, dryRun = false } = {}) {
     const acfg = this.accountCfg(account);
     const label = account.key || account.handle || 'default';
+    // 日志统一显示 handle；已读记录、开关、统计这些内部逻辑仍用 key
+    const logName = account.handle || label;
     const collected = await this.collectTweets(account);
     const fresh = collected.filter(({ key }) => !this.store.hasSeen(this.seenKey(account, key)));
 
     if (seed) {
       for (const { key } of fresh) this.store.markSeen(this.seenKey(account, key));
       await this.store.save();
-      this.logger.info(`[${label}] 已把现有 ${fresh.length} 条推文标记为已读`);
+      this.logger.info(`[${logName}] 已把现有 ${fresh.length} 条推文标记为已读`);
       return { fetched: collected.length, seeded: fresh.length, sent: 0 };
     }
 
     if (fresh.length === 0) {
       this.store.recordAccount(label, {});
-      this.logger.debug(`[${label}] 本轮无新推文（源内 ${collected.length} 条，均已读）`);
+      this.logger.debug(`[${logName}] 本轮无新推文（源内 ${collected.length} 条，均已读）`);
       return { fetched: collected.length, seeded: 0, sent: 0 };
     }
 
     const groups = this.groupsFor(account);
     if (groups.length === 0) {
       this.store.recordAccount(label, {});
-      this.logger.debug(`[${label}] 没有订阅该账号的群`);
+      this.logger.debug(`[${logName}] 没有订阅该账号的群`);
       return { fetched: collected.length, seeded: 0, sent: 0, groups: 0 };
     }
     // 陈旧推文过滤：停机一晚上再启动时，别把十几小时前的推当"新推"补发
@@ -494,14 +499,14 @@ export class Poller {
       for (const { key } of undated) this.store.markSeen(this.seenKey(account, key));
       await this.store.save();
       this.logger.warn(
-        `[${label}] 跳过 ${undated.length} 条没有发布时间的推文（避免把老推当新推）`,
+        `[${logName}] 跳过 ${undated.length} 条没有发布时间的推文（避免把老推当新推）`,
       );
     }
     if (stale.length) {
       for (const { key } of stale) this.store.markSeen(this.seenKey(account, key));
       await this.store.save();
       this.logger.info(
-        `[${label}] 跳过 ${stale.length} 条超过 ${maxPushAgeHours} 小时的陈旧推文（不再补发）`,
+        `[${logName}] 跳过 ${stale.length} 条超过 ${maxPushAgeHours} 小时的陈旧推文（不再补发）`,
       );
     }
     if (usable.length === 0) {
@@ -525,7 +530,7 @@ export class Poller {
         this.store.markSeen(this.seenKey(account, key));
         await this.store.save();
         this.logger.debug(
-          `[${label}] ${key} 被所有会话的「回复/转贴」开关挡下，跳过且不再消耗翻译额度`,
+          `[${logName}] ${key} 被所有会话的「回复/转贴」开关挡下，跳过且不再消耗翻译额度`,
         );
         continue;
       }
@@ -554,7 +559,7 @@ export class Poller {
         if (verdict.promo) {
           targets = targets.filter((g) => !this.store?.wantsPromoFilter?.(g.openid));
           this.logger.info(
-            `[${label}] ${key} 判定为推广内容，跳过 ${promoAmongTargets.length} 个开了「推广 关」的会话`,
+            `[${logName}] ${key} 判定为推广内容，跳过 ${promoAmongTargets.length} 个开了「推广 关」的会话`,
           );
           if (!targets.length) {
             this.store.markSeen(this.seenKey(account, key));
@@ -588,7 +593,7 @@ export class Poller {
             badgePath: badgeAllowed && shownVerified ? acfg.forward.verifiedBadgePath || null : null,
           });
         } catch (err) {
-          this.logger.warn(`[${label}] 准备头像/徽章失败: ${err.message}`);
+          this.logger.warn(`[${logName}] 准备头像/徽章失败: ${err.message}`);
         }
       }
 
@@ -611,7 +616,7 @@ export class Poller {
             },
           );
         } catch (err) {
-          this.logger.warn(`[${label}] 准备引用推文失败: ${err.message}`);
+          this.logger.warn(`[${logName}] 准备引用推文失败: ${err.message}`);
         }
       }
 
@@ -694,7 +699,7 @@ export class Poller {
             anySuccess = true;
             sent += 1;
             this.logger.info(
-              `[${label}] 已推送 ${key} → 群 ${group.openid}` +
+              `[${logName}] 已推送 ${key} → 群 ${group.openid}` +
                 `${result.images ? ` (+${result.images} 图)` : ''}`,
             );
           }
@@ -725,7 +730,7 @@ export class Poller {
     this.store.recordAccount(label, { sent, failed, error: lastError });
     await this.store.save();
     if (fresh.length > batch.length) {
-      this.logger.info(`[${label}] 还有 ${fresh.length - batch.length} 条新推文留到下一轮`);
+      this.logger.info(`[${logName}] 还有 ${usable.length - batch.length} 条新推文留到下一轮`);
     }
     return {
       fetched: collected.length,
@@ -798,7 +803,7 @@ export class Poller {
     await this.store.save();
     if (otherSubscribers.length) {
       this.logger.debug(
-        `[${account.key}] 还有 ${otherSubscribers.length} 个会话订阅该账号，订阅时只标记了 ${marked} 条超时推文，避免吞掉其它会话的存量`,
+        `[${account.handle || account.key}] 还有 ${otherSubscribers.length} 个会话订阅该账号，订阅时只标记了 ${marked} 条超时推文，避免吞掉其它会话的存量`,
       );
     }
     if (latest) this.pushRecent(latest.tweet);

@@ -715,6 +715,8 @@ export async function fetchXCookie(cfg, { request, logger, stateFile, meta }) {
   const before = items.length;
   items = items.filter((it) => isOwnTimelineItem(it, handle));
   if (logger && items.length < before) {
+    // 日志前缀统一用 @handle（和轮询里的 [TeamFalconsCS2] 一致）。
+    // 别用 key：同一条日志流里出现 [flc] 和 [TeamFalconsCS2] 两种写法，排查时分不清是哪个账号
     logger.debug(`[${handle}] 过滤掉 ${before - items.length} 条别人的推文（会话父推）`);
   }
 

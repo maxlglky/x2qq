@@ -266,7 +266,9 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
       replyTo: { msgId, seq: 1 },
     });
     if (r?.errors?.length) logger.warn(`/最新 部分失败: ${r.errors.join('; ')}`);
-    logger.info(`会话 ${openid} 拉取最新推文：${latestPick.account.key} ${latestPick.tweet.link}`);
+    logger.info(
+      `会话 ${openid} 拉取最新推文：${latestPick.account.handle || latestPick.account.key} ${latestPick.tweet.link}`,
+    );
   } catch (err) {
     logger.warn(`拉取最新推文失败: ${err.message}`);
     try {
@@ -357,7 +359,7 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
       replyTo: { msgId, seq: 1 },
     });
     if (r?.errors?.length) logger.warn(`/转推 部分失败: ${r.errors.join('; ')}`);
-    logger.info(`会话 ${openid} 手动转推 ${id}（${account.key}）`);
+    logger.info(`会话 ${openid} 手动转推 ${id}（${account.handle || account.key}）`);
   } catch (err) {
     logger.warn(`手动转推失败: ${err.message}`);
     try {
@@ -398,7 +400,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       // 「/回复 开」「/转贴 关」不带账号时作用于本会话全部已订阅账号
       const kindCmd = parseItemToggle(norm);
       if (kindCmd) {
-        logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
         const { kind, kindName, account, toggle, bulk, wantOn } = kindCmd;
         const verb = kindCmd.toggle || kindName;
         const target = account ? resolveAccount(cfg.accounts, account) : null;
@@ -450,7 +452,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       // 「/翻译 开」「/翻译 关」是群级开关，先单独处理
       const trMatch = norm.match(/^\/?翻译(?:\s+(开|开启|启用|on|关|关闭|停用|off))?$/);
       if (trMatch) {
-        logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
         const arg = trMatch[1] || '';
         const wantOn = ['开', '开启', '启用', 'on'].includes(arg);
         const wantOff = ['关', '关闭', '停用', 'off'].includes(arg);
@@ -479,7 +481,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       // 「/推广 开」「/推广 关」：关掉后新推会先让大模型判断是不是推广内容
       const promoMatch = norm.match(/^\/?推广(?:\s+(开|开启|启用|on|关|关闭|停用|off))?$/);
       if (promoMatch) {
-        logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
         const arg = promoMatch[1] || '';
         const wantOn = ['开', '开启', '启用', 'on'].includes(arg);
         const wantOff = ['关', '关闭', '停用', 'off'].includes(arg);
@@ -507,7 +509,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
 
       // 「/转推 <推文id>」：立刻把这条推文发出来（不看订阅、不看新旧）
       if (matchKeyword(msg.content, retweetWords)) {
-        logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
         await replyTweet({
           cfg,
           qq,
@@ -526,9 +528,9 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
 
       // 大群开了「全量消息」会收到每条聊天，只在命中指令时打 info 日志
       if (enable || disable || latest) {
-        logger.info(`收到指令 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
       } else {
-        logger.debug(`收到群消息 [${openid.slice(0, 8)}] ${JSON.stringify(msg.content)}`);
+        logger.debug(`收到群消息 [${openid}] ${JSON.stringify(msg.content)}`);
       }
 
       if (!enable && !disable && !latest) {
@@ -593,7 +595,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       }
       await store.save();
       logger.info(
-        `群 ${openid} ${enable ? '订阅' : '退订'} ${account.key}（${account.displayName}）`,
+        `群 ${openid} ${enable ? '订阅' : '退订'} ${account.handle || account.key}（${account.displayName}）`,
       );
 
       let greet = null;
@@ -601,9 +603,11 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         try {
           greet = await poller.subscribeGreet(account, openid);
           if (greet.delivered) {
-            logger.info(`已向群 ${openid} 推送 ${account.key} 的最新一条推文`);
+            logger.info(`已向群 ${openid} 推送 ${account.handle || account.key} 的最新一条推文`);
           } else {
-            logger.info(`订阅 ${account.key}：最新推文未能送达，已把 ${greet.total} 条历史标记为已读`);
+            logger.info(
+        `订阅 ${account.handle || account.key}：最新推文未能送达，已把 ${greet.total} 条历史标记为已读`,
+      );
           }
         } catch (err) {
           logger.warn(`订阅欢迎推送失败（不影响后续推送）: ${err.message}`);
@@ -966,17 +970,17 @@ async function cmdXprobe() {
       const json = await client.userTweets(userId, 10);
       const items = extractTimelineItems(json, handle);
       if (!items.length) {
-        logger.warn(`[${account.key}] 时间线为空`);
+        logger.warn(`[${account.handle || account.key}] 时间线为空`);
         continue;
       }
       items.sort((a, b) => new Date(a.published) - new Date(b.published));
-      logger.info(`[${account.key}] 拉到 ${items.length} 条，最新 3 条：`);
+      logger.info(`[${account.handle || account.key}] 拉到 ${items.length} 条，最新 3 条：`);
       for (const it of items.slice(-3)) {
         console.log(`  ${it.published}  ${it.link}`);
         console.log(`    ${(it.text || '').slice(0, 50).replace(/\n/g, ' ')}`);
       }
     } catch (err) {
-      logger.error(`[${account.key}] 失败: ${err.message}`);
+      logger.error(`[${account.handle || account.key}] 失败: ${err.message}`);
     }
   }
   return 0;
