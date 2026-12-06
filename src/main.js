@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { readFile, writeFile } from 'node:fs/promises';
-import { unlinkSync } from 'node:fs';
+import { readFileSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildArkCard, formatTweet, formatTweetMarkdown } from './format.js';
+import { formatTweet } from './format.js';
 import {
   DEFAULT_COMMANDS,
   extractCommandArg,
@@ -15,12 +15,13 @@ import {
   parseTweetId,
   resolveAccount,
 } from './commands.js';
-import { fetchTweetDetail, fetchTweetMedia, resolveRepost } from './fx.js';
+import { fetchTweetDetail, resolveRepost } from './fx.js';
 import { GroupWatcher } from './gateway.js';
 import { request } from './http.js';
 import { Poller } from './poller.js';
 import { QQClient } from './qq.js';
 import { Store } from './store.js';
+import { translateConfig } from './translate.js';
 import { createLogger, readJson, truncate } from './util.js';
 import { XCookieClient, extractTimelineItems } from './xgraphql.js';
 
@@ -402,7 +403,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       if (kindCmd) {
         logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
         const { kind, kindName, account, toggle, bulk, wantOn } = kindCmd;
-        const verb = kindCmd.toggle || kindName;
+        const verb = kindName;
         const target = account ? resolveAccount(cfg.accounts, account) : null;
         const group = store.getGroup(openid);
         const subs = (group?.accounts || []).filter((key) =>
@@ -460,8 +461,13 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         if (wantOn || wantOff) {
           store.setTranslate(openid, wantOn);
           await store.save();
+          const tConf = translateConfig(cfg);
+          const providerDesc =
+            tConf.provider === 'api'
+              ? `大模型（${tConf.api.displayName || tConf.api.model || 'AI'}，失败自动回退 X 翻译）`
+              : 'X 自带的中文翻译';
           replyText = wantOn
-            ? '✅ 已开启翻译：之后推送的推文会使用 X 自带的中文翻译，并标注「由X自动翻译」。'
+            ? `✅ 已开启翻译：之后推送的推文会使用${providerDesc}。`
             : '🔕 已关闭翻译：之后推送的推文保留原文。';
           logger.info(`群 ${openid} 翻译开关 -> ${wantOn ? '开' : '关'}`);
         } else {
@@ -712,16 +718,14 @@ async function acquireSingleInstance(logger) {
   await writeFile(lockPath, payload, 'utf8');
   const release = () => {
     try {
-      unlinkSync(lockPath);
+      // 只在锁文件仍属于当前进程时才删，避免误删新实例的锁
+      const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+      if (cur?.pid === process.pid) unlinkSync(lockPath);
     } catch {
       /* ignore */
     }
   };
   process.on('exit', release);
-  process.on('SIGINT', () => {
-    release();
-    process.exit(0);
-  });
   return release;
 }
 
@@ -731,14 +735,19 @@ async function cmdRun() {
   const release = await acquireSingleInstance(logger);
   if (!release) return 2;
 
+  let watcher = null;
   if (cfg.watchGroups) {
-    const watcher = createWatcher({ cfg, logger, store, qq, poller });
+    watcher = createWatcher({ cfg, logger, store, qq, poller });
     watcher.start();
-    process.on('SIGINT', () => {
-      watcher.stop();
-      process.exit(0);
-    });
   }
+
+  const shutdown = () => {
+    watcher?.stop();
+    release();
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 
   // 只对「还没有任何已读记录」的账号做 seed：
   // 全新安装、或刚加的账号，先把存量标记为已读，避免把历史推文当成新推补发。
@@ -879,10 +888,14 @@ async function cmdSendTweet(args) {
     id: detail.id,
     text: detail.text,
     link: detail.url,
+    author: detail.author || account.displayName || '',
+    verified: detail.authorVerified === true,
     published: detail.createdAt ? new Date(detail.createdAt) : undefined,
     images: detail.photos.map((p) => p.url),
-    isReply: false,
+    isReply: Boolean(detail.replyToStatusId),
     isRetweet: false,
+    replyTo: detail.replyTo || '',
+    replyToStatusId: detail.replyToStatusId || '',
   };
 
   const idx = args.indexOf('--group');
@@ -893,20 +906,7 @@ async function cmdSendTweet(args) {
     return 1;
   }
 
-  let header = null;
-  if ((cfg.forward.style || 'text') === 'markdown') {
-    header = await qq
-      .prepareHeader({
-        avatarUrls: [cfg.x.avatarUrl, detail.authorAvatar, poller.meta.avatar],
-        badgePath: cfg.forward.verifiedBadge === false ? null : cfg.forward.verifiedBadgePath,
-      })
-      .catch(() => null);
-  }
-
   const text = formatTweet(tweet, cfg);
-  const quoteBlock = detail.quote
-    ? await qq.prepareQuote(detail.quote).catch(() => null)
-    : null;
   console.log(`\n=== 发送单条推文到 ${groups.length} 个群 ===\n${text}\n`);
   console.log(
     `图片 ${detail.photos.length} 张，视频 ${detail.videos.length} 个，引用 ${detail.quote ? 1 : 0} 条`,
@@ -915,18 +915,7 @@ async function cmdSendTweet(args) {
   let ok = 0;
   for (const group of groups) {
     try {
-      const result = await qq.deliver(group.openid, text, tweet.images, {
-        sendImages: cfg.forward.sendImages !== false,
-        maxImages: cfg.forward.maxImages ?? 6,
-        style: cfg.forward.style || 'text',
-        markdownImage: cfg.forward.markdownImage === true,
-        header,
-        photos: detail.photos,
-        videos: detail.videos,
-        quote: quoteBlock,
-        markdownBuilder: (ctx) => formatTweetMarkdown(tweet, cfg, ctx || {}),
-        arkBuilder: (imageUrl) => buildArkCard(tweet, cfg, imageUrl),
-      });
+      const result = await poller.sendTweetToGroup(account, tweet, group.openid);
       console.log(
         `群 ${group.openid}: ${result.text ? '成功' : '失败'}` +
           `(${result.styleUsed || (result.markdown ? 'markdown' : 'text')})` +

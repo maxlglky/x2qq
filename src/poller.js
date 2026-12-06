@@ -223,7 +223,10 @@ export class Poller {
       });
       if (!client.enabled) return '';
       const text = await client.translateTweet(tweetId);
-      if (text) this.translationCache.set(tweetId, { text, at: Date.now() });
+      if (text) {
+        if (this.translationCache.size > 500) this.translationCache.clear();
+        this.translationCache.set(tweetId, { text, at: Date.now() });
+      }
       return text;
     } catch (err) {
       this.logger.warn(`翻译失败（本条用原文）: ${err.message}`);
@@ -584,8 +587,8 @@ export class Poller {
           // 转推看原推作者，普通推文看本账号（GraphQL 的 is_blue_verified 优先）
           const badgeAllowed = acfg.forward.verifiedBadge !== false;
           const shownVerified = repost
-            ? Boolean(detail?.authorVerified)
-            : Boolean(displayTweet?.verified) || Boolean(detail?.authorVerified);
+            ? (extras.verified ?? Boolean(detail?.authorVerified))
+            : Boolean(displayTweet?.verified) || (extras.verified ?? Boolean(detail?.authorVerified));
           header = await this.qq.prepareHeader({
             avatarUrls: repost
               ? [detail?.authorAvatar]
@@ -652,14 +655,16 @@ export class Poller {
         if (!translatedText) translateBy = '';
       }
 
+      // 与群无关的上下文只在循环外准备一次，避免多群推送时重复查原推/上传头像
+      const replyContext = displayTweet?.isReply
+        ? await this.buildReplyContext(displayTweet, acfg)
+        : null;
+      const mainPhotoTags = await this.mainPhotoTags(acfg, displayTweet, tweet, detail);
+      // 引用推文 / 被回复原推里的视频：自带视频 + 外链 player 卡片，都当普通视频发
+      const quoteVideos = this.videosOfBlocks(quoteBlock, replyContext);
+
       for (const group of targets) {
         try {
-          const replyContext = displayTweet?.isReply
-            ? await this.buildReplyContext(displayTweet, acfg)
-            : null;
-          const mainPhotoTags = await this.mainPhotoTags(acfg, displayTweet, tweet, detail);
-          // 引用推文 / 被回复原推里的视频：自带视频 + 外链 player 卡片，都当普通视频发
-          const quoteVideos = this.videosOfBlocks(quoteBlock, replyContext);
           const result = await this.qq.deliver(
             group.openid,
             text,
@@ -724,12 +729,14 @@ export class Poller {
         const originalId = detail?.id ? `x:${detail.id}` : null;
         if (originalId && originalId !== key) this.store.markSeen(this.seenKey(account, originalId));
         this.pushRecent(displayTweet);
+        // 每条推送成功后立刻落盘，避免本轮中途异常/重启导致已发推文重复推送
+        await this.store.save();
       }
     }
 
     this.store.recordAccount(label, { sent, failed, error: lastError });
     await this.store.save();
-    if (fresh.length > batch.length) {
+    if (usable.length > batch.length) {
       this.logger.info(`[${logName}] 还有 ${usable.length - batch.length} 条新推文留到下一轮`);
     }
     return {
@@ -818,14 +825,17 @@ export class Poller {
     const { displayTweet, repost } = resolveRepost(tweet, detail, acfg);
     const text = formatTweet(displayTweet, acfg);
 
+    const extras = await this.fetchTweetExtras(acfg, detail?.id || statusId);
+    const { photos, cardSource } = this.buildPhotos(detail, tweet, extras, acfg);
+
     let header = null;
     if (acfg.forward.style === 'markdown') {
       try {
-        // 同 tickAccount：只有卡片上显示的那个人真认证才画蓝 V
+        // 同 tickAccount：只有卡片上显示的那个人真认证才画蓝 V（GraphQL 的 is_blue_verified 优先）
         const badgeAllowed = acfg.forward.verifiedBadge !== false;
         const shownVerified = repost
-          ? Boolean(detail?.authorVerified)
-          : Boolean(displayTweet?.verified) || Boolean(detail?.authorVerified);
+          ? (extras.verified ?? Boolean(detail?.authorVerified))
+          : Boolean(displayTweet?.verified) || (extras.verified ?? Boolean(detail?.authorVerified));
         header = await this.qq.prepareHeader({
           avatarUrls: repost
             ? [detail?.authorAvatar]
@@ -859,9 +869,6 @@ export class Poller {
         /* 引用块失败不影响主卡片 */
       }
     }
-
-    const extras = await this.fetchTweetExtras(acfg, detail?.id || statusId);
-    const { photos, cardSource } = this.buildPhotos(detail, tweet, extras, acfg);
 
     const replyContext = displayTweet?.isReply
       ? await this.buildReplyContext(displayTweet, acfg)

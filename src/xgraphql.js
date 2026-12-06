@@ -7,7 +7,8 @@
  *
  * 代价：auth_token 会过期，queryId 会随 X 前端改版变化 —— 这里都做了自动处理。
  */
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
+import { writeJsonAtomic } from './util.js';
 
 // X 网页版长期使用的公开 bearer（前端包里就有，不是账号凭据）
 const WEB_BEARER =
@@ -119,11 +120,10 @@ export class XCookieClient {
   async saveState() {
     if (!this.stateFile) return;
     try {
-      await writeFile(
-        this.stateFile,
-        JSON.stringify({ queryIds: this.queryIds, queryIdsAt: this.queryIdsAt }, null, 2),
-        'utf8',
-      );
+      await writeJsonAtomic(this.stateFile, {
+        queryIds: this.queryIds,
+        queryIdsAt: this.queryIdsAt,
+      });
     } catch {
       /* 写缓存失败不影响主流程 */
     }
@@ -223,7 +223,14 @@ export class XCookieClient {
       )) {
         addCandidate(m[1], m[2]);
       }
-      if (found.UserTweets && found.UserByScreenName && found.UserTweetsAndReplies) break;
+      if (
+        found.UserTweets &&
+        found.UserByScreenName &&
+        found.UserRepliesTimeline &&
+        found.TweetResultByRestId
+      ) {
+        break;
+      }
     }
 
     if (!found.UserTweets && !found.UserByScreenName) {
@@ -616,12 +623,15 @@ export function xTweetToItem(node, screenName) {
     .filter((u) => typeof u === 'string' && /^https?:\/\//.test(u));
 
   // 图片「人物标记」：media[].features.all.tags[]，X 客户端会显示成「某某 及另外 N 人」
-  // 转推时原推的 media 在 retweeted_status_result 里，一起看了
-  const innerMedia = legacy.retweeted_status_result?.result?.legacy?.extended_entities?.media || [];
+  // 转推时原推的 media 在 retweeted_status_result 里，一起看了（兼容 TweetWithVisibilityResults 包装）
+  const rtRes = legacy.retweeted_status_result?.result;
+  const rtNode = rtRes?.__typename === 'TweetWithVisibilityResults' && rtRes.tweet ? rtRes.tweet : rtRes;
+  const innerMedia = rtNode?.legacy?.extended_entities?.media || [];
   const photoTags = extractPhotoTags([...media, ...innerMedia]);
 
-  // 没有 created_at 就留空，绝不拿「当前时间」冒充 —— 否则老推文会像刚发的一样被推出去
-  const createdAt = legacy.created_at ? new Date(legacy.created_at) : null;
+  // 没有 created_at（或非法日期）就留空，绝不拿「当前时间」冒充 —— 否则老推文会像刚发的一样被推出去
+  const parsedDate = legacy.created_at ? new Date(legacy.created_at) : null;
+  const createdAt = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : null;
 
   return {
     id: `x:${idStr}`,
@@ -738,8 +748,14 @@ export function pickOwnAvatar(json, items = [], handle = '') {
   const own =
     userInfo(result).avatar || userInfo(result.core?.user_results?.result || {}).avatar || '';
   if (own) return own;
-  const name = String(handle || '').replace(/^@/, '');
+  const name = String(handle || '')
+    .replace(/^@/, '')
+    .toLowerCase();
   if (!name) return '';
   const tag = `/${name}/status/`;
-  return items.find((i) => i.avatar && String(i.link || '').includes(tag))?.avatar || '';
+  return (
+    items.find(
+      (i) => !i.isRetweet && i.avatar && String(i.link || '').toLowerCase().includes(tag),
+    )?.avatar || ''
+  );
 }

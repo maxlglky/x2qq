@@ -1,7 +1,7 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { request, requestJson } from './http.js';
-import { imageDimensions, imageFallbackUrls, sleep } from './util.js';
+import { imageDimensions, imageFallbackUrls, sleep, writeJsonAtomic } from './util.js';
 
 export class QQApiError extends Error {
   constructor(status, payload) {
@@ -101,26 +101,35 @@ export class QQClient {
     if (!force && this.tokenCache.value && now < this.tokenCache.expiresAt - 60_000) {
       return this.tokenCache.value;
     }
-    const { status, data } = await requestJson(
-      `${this.tokenBase}/app/getAppAccessToken`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          appId: this.cfg.qq.appId,
-          clientSecret: this.cfg.qq.appSecret,
-        }),
-        timeoutMs: 15_000,
-      },
-    );
-    if (status !== 200 || !data?.access_token) {
-      throw new Error(`获取 access_token 失败: HTTP ${status} ${JSON.stringify(data)}`);
+    if (!force && this._tokenPromise) return this._tokenPromise;
+    const req = (async () => {
+      const { status, data } = await requestJson(
+        `${this.tokenBase}/app/getAppAccessToken`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            appId: this.cfg.qq.appId,
+            clientSecret: this.cfg.qq.appSecret,
+          }),
+          timeoutMs: 15_000,
+        },
+      );
+      if (status !== 200 || !data?.access_token) {
+        throw new Error(`获取 access_token 失败: HTTP ${status} ${JSON.stringify(data)}`);
+      }
+      this.tokenCache = {
+        value: data.access_token,
+        expiresAt: Date.now() + (data.expires_in ?? 7200) * 1000,
+      };
+      return this.tokenCache.value;
+    })();
+    this._tokenPromise = req;
+    try {
+      return await req;
+    } finally {
+      if (this._tokenPromise === req) this._tokenPromise = null;
     }
-    this.tokenCache = {
-      value: data.access_token,
-      expiresAt: now + (data.expires_in ?? 7200) * 1000,
-    };
-    return this.tokenCache.value;
   }
 
   async api(method, path, body, { allowRetry = true } = {}) {
@@ -643,11 +652,7 @@ export class QQClient {
   async saveMediaCache() {
     if (!this.mediaCacheFile) return;
     try {
-      await writeFile(
-        this.mediaCacheFile,
-        JSON.stringify(Object.fromEntries(this.mediaCache), null, 2),
-        'utf8',
-      );
+      await writeJsonAtomic(this.mediaCacheFile, Object.fromEntries(this.mediaCache));
     } catch {
       /* 缓存写失败不影响发送 */
     }
@@ -818,8 +823,11 @@ export class QQClient {
 
   /** 把一条推文发到指定群：Markdown 卡片优先，失败退回纯文本。 */
   async deliver(groupOpenid, text, imageUrls = [], opts = {}) {
-    const wait = this.limiter.acquire(groupOpenid);
-    if (wait > 0) await sleep(wait);
+    for (;;) {
+      const wait = this.limiter.acquire(groupOpenid);
+      if (wait <= 0) break;
+      await sleep(wait);
+    }
 
     const result = { text: false, images: 0, errors: [], markdown: false, ark: false };
     // 被动回复（5 分钟内有效，不占主动消息配额）：带上 msg_id 与递增的 msg_seq
@@ -1065,9 +1073,9 @@ export class QQClient {
           ).catch(() => {});
         };
 
-        if (opts.videos && opts.videos.length) {
+        for (const video of opts.videos || []) {
           try {
-            await sendVideo(opts.videos[0]);
+            await sendVideo(video);
           } catch (err) {
             if (isViolationError(err)) await noteVideoBlocked();
             else result.errors.push(`视频: ${err.message}`);

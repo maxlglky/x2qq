@@ -1,4 +1,4 @@
-import { readFile, writeFile, rename, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, rename, mkdir, unlink } from 'node:fs/promises';
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 
@@ -91,11 +91,30 @@ export async function readJson(file, fallback) {
   }
 }
 
+let atomicSeq = 0;
+const atomicQueues = new Map();
+
 export async function writeJsonAtomic(file, value) {
-  await mkdir(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
-  await rename(tmp, file);
+  const prev = atomicQueues.get(file) || Promise.resolve();
+  const task = prev
+    .catch(() => {})
+    .then(async () => {
+      await mkdir(dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.${++atomicSeq}.tmp`;
+      try {
+        await writeFile(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8');
+        await rename(tmp, file);
+      } catch (err) {
+        await unlink(tmp).catch(() => {});
+        throw err;
+      }
+    });
+  atomicQueues.set(file, task);
+  try {
+    return await task;
+  } finally {
+    if (atomicQueues.get(file) === task) atomicQueues.delete(file);
+  }
 }
 
 /**
@@ -245,6 +264,28 @@ export function imageDimensions(buffer) {
     if (buffer.toString('ascii', 0, 3) === 'GIF') {
       return { width: buffer.readUInt16LE(6), height: buffer.readUInt16LE(8) };
     }
+    // WebP (RIFF....WEBP)
+    if (
+      buffer.toString('ascii', 0, 4) === 'RIFF' &&
+      buffer.toString('ascii', 8, 12) === 'WEBP' &&
+      buffer.length >= 30
+    ) {
+      const chunk = buffer.toString('ascii', 12, 16);
+      if (chunk === 'VP8X') {
+        const width = 1 + buffer.readUIntLE(24, 3);
+        const height = 1 + buffer.readUIntLE(27, 3);
+        if (width && height) return { width, height };
+      } else if (chunk === 'VP8L' && buffer[20] === 0x2f) {
+        const bits = buffer.readUInt32LE(21);
+        const width = (bits & 0x3fff) + 1;
+        const height = ((bits >> 14) & 0x3fff) + 1;
+        if (width && height) return { width, height };
+      } else if (chunk === 'VP8 ' && buffer[23] === 0x9d && buffer[24] === 0x01 && buffer[25] === 0x2a) {
+        const width = buffer.readUInt16LE(26) & 0x3fff;
+        const height = buffer.readUInt16LE(28) & 0x3fff;
+        if (width && height) return { width, height };
+      }
+    }
     // JPEG
     if (buffer[0] === 0xff && buffer[1] === 0xd8) {
       let i = 2;
@@ -273,7 +314,7 @@ export function imageDimensions(buffer) {
           break;
         }
         const len = buffer.readUInt16BE(i + 2);
-        if (!len) break;
+        if (len < 2) break;
         i += 2 + len;
       }
     }
@@ -313,7 +354,8 @@ export function imageFallbackUrls(url) {
   return ['4096x4096', 'large', 'medium'].map((n) => imageVariantUrl(src, n));
 }
 
-/** 解析 "1.5m" / "30s" / "2h" 这类时长；纯数字按秒处理。 */export function parseDuration(value, fallbackMs) {
+/** 解析 "1.5m" / "30s" / "2h" 这类时长；纯数字按秒处理。 */
+export function parseDuration(value, fallbackMs) {
   if (value === undefined || value === null) return fallbackMs;
   if (typeof value === 'number') return value * 1000;
   const m = String(value).trim().match(/^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i);

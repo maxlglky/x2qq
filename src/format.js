@@ -84,7 +84,7 @@ const URL_RE = new RegExp(`https?:\\/\\/${URL_CHAR}+(?:\\(${URL_CHAR}*\\)${URL_C
  */
 const BARE_URL_RE = new RegExp(
   `(?<![\\w/.@-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+` +
-    `(?:com|net|org|tv|jp|io|me|co|app|dev|gg|link|site|xyz|info|news|club|live|fm|to|cc|ly|be|ai|rs|run|tv)` +
+    `(?:com|net|org|tv|jp|io|me|co|app|dev|gg|link|site|xyz|info|news|club|live|fm|to|cc|ly|be|ai|rs|run)` +
     `\\/${URL_CHAR}*(?:\\(${URL_CHAR}*\\)${URL_CHAR}*)*`,
   'gi',
 );
@@ -149,10 +149,14 @@ export function truncateMarkdown(text, max) {
   if (nl > limit * 0.5) cut = cut.slice(0, nl);
 
   // 最后一行如果起了个链接/图片却没闭合，整行去掉
-  const open = cut.lastIndexOf('](');
-  if (open >= 0 && !cut.slice(open).includes(')')) {
-    const prevLine = cut.lastIndexOf('\n');
-    cut = prevLine > 0 ? cut.slice(0, prevLine) : cut.slice(0, open);
+  const prevLine = cut.lastIndexOf('\n');
+  const lastLine = prevLine >= 0 ? cut.slice(prevLine + 1) : cut;
+  const openParen = lastLine.lastIndexOf('](');
+  const unclosedLink = openParen >= 0 && !lastLine.slice(openParen).includes(')');
+  const openImg = lastLine.lastIndexOf('![');
+  const unclosedImg = openImg >= 0 && !lastLine.slice(openImg).includes(')');
+  if (unclosedLink || unclosedImg) {
+    cut = prevLine >= 0 ? cut.slice(0, prevLine) : cut.slice(0, unclosedImg ? openImg : openParen);
   }
   // 切在半个 emoji 上会留下乱码，去掉末尾孤立的代理项
   return `${dropLoneSurrogate(cut.trimEnd())}…`;
@@ -545,7 +549,10 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
     if (qVideoCount === 1) inner.push('🎬 视频共 1 段，见下条消息');
     else if (qVideoCount > 1) inner.push(`🎬 视频共 ${qVideoCount} 段，见下条消息`);
     const qmeta = [];
-    if (quote.time) qmeta.push(formatFooterTime(new Date(quote.time), cfg.forward.timeZone));
+    if (quote.time) {
+      const qt = formatFooterTime(new Date(quote.time), cfg.forward.timeZone);
+      if (qt) qmeta.push(qt);
+    }
     const qlink = quote.article?.url || quote.link || '';
     if (qlink) qmeta.push(`[查看原帖 ↗](${qlink})`);
     if (qmeta.length) {
@@ -573,7 +580,10 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
 
   const meta = [];
   const stamp = tweet.published || ctx.repost?.time;
-  if (stamp) meta.push(formatFooterTime(stamp, cfg.forward.timeZone));
+  if (stamp) {
+    const mt = formatFooterTime(stamp, cfg.forward.timeZone);
+    if (mt) meta.push(mt);
+  }
   if (cfg.forward.includeLink !== false && tweet.link) {
     meta.push(`[查看原帖 ↗](${tweet.link})`);
   }

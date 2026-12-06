@@ -33,7 +33,10 @@ function tunnelAgent(proxyUrl) {
 
   agent.createConnection = (options, callback) => {
     const sock = net.connect(proxyPort, proxy.hostname);
+    let done = false;
     const fail = (err) => {
+      if (done) return;
+      done = true;
       sock.destroy();
       callback(err);
     };
@@ -48,11 +51,18 @@ function tunnelAgent(proxyUrl) {
       sock.write(lines.join('\r\n') + '\r\n\r\n');
 
       let buffer = Buffer.alloc(0);
+      const onEnd = () => fail(new Error('代理 CONNECT 响应未完成即断开'));
       const onData = (chunk) => {
         buffer = Buffer.concat([buffer, chunk]);
+        if (buffer.length > 16 * 1024) {
+          sock.removeListener('data', onData);
+          sock.removeListener('end', onEnd);
+          return fail(new Error('代理 CONNECT 响应头过大'));
+        }
         const end = buffer.indexOf('\r\n\r\n');
         if (end === -1) return;
         sock.removeListener('data', onData);
+        sock.removeListener('end', onEnd);
         const head = buffer.subarray(0, end).toString('utf8');
         if (!/^HTTP\/1\.[01] 200/.test(head)) {
           return fail(new Error(`代理 CONNECT 失败: ${head.split('\r\n')[0]}`));
@@ -61,10 +71,15 @@ function tunnelAgent(proxyUrl) {
           socket: sock,
           servername: options.servername || options.host,
         });
-        secure.once('secureConnect', () => callback(null, secure));
+        secure.once('secureConnect', () => {
+          if (done) return;
+          done = true;
+          callback(null, secure);
+        });
         secure.once('error', fail);
       };
       sock.on('data', onData);
+      sock.once('end', onEnd);
     });
   };
 
@@ -118,14 +133,25 @@ async function requestWithRedirects(url, opts = {}) {
   let current = url;
   let method = (opts.method || 'GET').toUpperCase();
   let body = opts.body;
+  let headers = opts.headers;
   let redirects = opts.redirect ?? 3;
 
   for (;;) {
-    const res = await once(current, { ...opts, method, body });
+    const res = await once(current, { ...opts, method, body, headers });
     const location = res.headers.location;
     if (res.status >= 300 && res.status < 400 && location && redirects > 0) {
       redirects -= 1;
-      current = new URL(location, current).toString();
+      const prevOrigin = new URL(current).origin;
+      const nextUrl = new URL(location, current);
+      // 跨域重定向时剥离敏感鉴权头，避免 cookie / token 泄露到第三方域名
+      if (nextUrl.origin !== prevOrigin && headers) {
+        const clean = {};
+        for (const [k, v] of Object.entries(headers)) {
+          if (!/^(authorization|cookie|x-csrf-token)$/i.test(k)) clean[k] = v;
+        }
+        headers = clean;
+      }
+      current = nextUrl.toString();
       if (res.status === 303 || (res.status === 301 && method !== 'GET')) {
         method = 'GET';
         body = undefined;

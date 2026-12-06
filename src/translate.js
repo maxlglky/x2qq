@@ -161,7 +161,9 @@ export async function classifyPromo(text, apiCfg = {}, { request = requestJson, 
   }
   const answer = answerRaw.replace(/[^A-Za-z]/g, '').toUpperCase();
   if (!answer) throw new Error('推广判定没有返回内容');
-  const promo = answer.includes('PROMO');
+  // 防止模型输出 "NOT PROMO" / "NON-PROMO" 被 includes('PROMO') 误判为推广
+  const negated = /(?:NOT|NON|NO)PROMO/.test(answer);
+  const promo = !negated && answer.includes('PROMO');
   logger?.debug?.(`推广判定：${promo ? 'PROMO' : 'OK'}（${answer}）`);
   return { promo, answer };
 }

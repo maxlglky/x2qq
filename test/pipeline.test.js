@@ -39,8 +39,10 @@ import {
   formatFooterTime,
   imageDimensions,
   originalImageUrl,
+  readJson,
   truncate,
   videoFileName,
+  writeJsonAtomic,
 } from '../src/util.js';
 import {
   formatTweet,
@@ -2787,6 +2789,177 @@ test('被动回复额度用完时不再下载/上传视频', async () => {
     assert.equal(r.videos || 0, 0, '没发出去就不能计成已发送视频');
     assert.equal(r.videosSkipped, 1, '要记录被跳过的视频数量');
     assert.equal(r.images, 4);
+  } finally {
+    server.close();
+  }
+});
+
+test('推广判定：NOT PROMO / NON-PROMO 不误判为推广', async () => {
+  const apiCfg = { baseUrl: 'https://api.example.com', apiKey: 'sk-test', model: 'test-m' };
+  for (const reply of ['NOT PROMO', 'non-promo', 'No promo']) {
+    const res = await classifyPromo('普通演出情报', apiCfg, {
+      request: async () => ({
+        status: 200,
+        data: { choices: [{ message: { content: reply } }] },
+      }),
+    });
+    assert.equal(res.promo, false, `模型回答 ${reply} 不应判为推广`);
+  }
+});
+
+test('xTweetToItem：非法 created_at 不崩溃，且转推 VisibilityResults 仍能取人物标记', () => {
+  const node = {
+    rest_id: '99887766',
+    core: { user_results: { result: { legacy: { name: 'A', screen_name: 'UserA' } } } },
+    legacy: {
+      id_str: '99887766',
+      full_text: 'RT @b: photo',
+      created_at: 'not-a-valid-date',
+      retweeted_status_result: {
+        result: {
+          __typename: 'TweetWithVisibilityResults',
+          tweet: {
+            legacy: {
+              extended_entities: {
+                media: [
+                  {
+                    features: {
+                      all: { tags: [{ type: 'user', user_id: '123', name: '张三', screen_name: 'zs' }] },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const item = xTweetToItem(node, 'usera');
+  assert.equal(item.published, '');
+  assert.equal(item.photoTags.length, 1);
+  assert.equal(item.photoTags[0].name, '张三');
+
+  const avatar = pickOwnAvatar(
+    {},
+    [
+      { isRetweet: true, avatar: 'https://pbs.twimg.com/rt.jpg', link: 'https://x.com/UserA/status/1' },
+      { isRetweet: false, avatar: 'https://pbs.twimg.com/own.jpg', link: 'https://x.com/UserA/status/2' },
+    ],
+    'usera',
+  );
+  assert.equal(avatar, 'https://pbs.twimg.com/own.jpg');
+});
+
+test('writeJsonAtomic 并发写同一文件不互相冲突', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-atomic-'));
+  const file = join(dir, 'state.json');
+  await Promise.all(
+    Array.from({ length: 12 }, (_, i) => writeJsonAtomic(file, { seq: i, list: [1, 2, 3] })),
+  );
+  const final = await readJson(file, null);
+  assert.equal(final.seq, 11, '串行化队列后最后一次写入应生效');
+});
+
+test('imageDimensions 支持 WebP（VP8X / VP8L / VP8）宽高解析', () => {
+  // VP8X: 800x600 -> width-1=799 (0x00031f), height-1=599 (0x000257)
+  const vp8x = Buffer.alloc(30);
+  vp8x.write('RIFF', 0, 'ascii');
+  vp8x.write('WEBP', 8, 'ascii');
+  vp8x.write('VP8X', 12, 'ascii');
+  vp8x.writeUIntLE(799, 24, 3);
+  vp8x.writeUIntLE(599, 27, 3);
+  assert.deepEqual(imageDimensions(vp8x), { width: 800, height: 600 });
+
+  // VP8L: 320x240 -> (319) | ((239) << 14)
+  const vp8l = Buffer.alloc(30);
+  vp8l.write('RIFF', 0, 'ascii');
+  vp8l.write('WEBP', 8, 'ascii');
+  vp8l.write('VP8L', 12, 'ascii');
+  vp8l[20] = 0x2f;
+  vp8l.writeUInt32LE((319 & 0x3fff) | ((239 & 0x3fff) << 14), 21);
+  assert.deepEqual(imageDimensions(vp8l), { width: 320, height: 240 });
+});
+
+test('formatTweetMarkdown 无效时间不产生前导竖线；truncateMarkdown 不留半截图片', () => {
+  const cfg = baseConfig({ forward: { style: 'markdown', includeLink: true, timeZone: 'Asia/Shanghai' } });
+  const md = formatTweetMarkdown(
+    { text: 'hello', link: 'https://x.com/a/status/1', published: new Date('invalid') },
+    cfg,
+    { quote: { name: 'Q', text: 'q', link: 'https://x.com/q/status/2', time: 'invalid' } },
+  );
+  assert.ok(!md.includes('\n｜['), '主推页脚不应出现前导竖线');
+  assert.ok(!md.includes('> ｜['), '引用页脚不应出现前导竖线');
+
+  const cut = truncateMarkdown('第一行\n![推文配图 #600px #400px](https://example.com/a.jpg)', 15);
+  assert.ok(!cut.includes('!['), '截在半截图片语法上时应整行去掉');
+});
+
+test('request 跨域重定向时剥离 Authorization 与 Cookie 头', async () => {
+  let targetHeaders = null;
+  const target = createServer((req, res) => {
+    targetHeaders = req.headers;
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('ok');
+  });
+  await new Promise((r) => target.listen(0, '127.0.0.1', r));
+  const targetPort = target.address().port;
+
+  const origin = createServer((_req, res) => {
+    res.writeHead(302, { location: `http://127.0.0.1:${targetPort}/dest` });
+    res.end();
+  });
+  await new Promise((r) => origin.listen(0, '127.0.0.1', r));
+  const originPort = origin.address().port;
+
+  try {
+    const res = await request(`http://127.0.0.1:${originPort}/start`, {
+      headers: {
+        authorization: 'Bearer secret',
+        cookie: 'auth_token=abc',
+        'x-csrf-token': 'tok',
+        'x-custom': 'keep',
+      },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(targetHeaders.authorization, undefined);
+    assert.equal(targetHeaders.cookie, undefined);
+    assert.equal(targetHeaders['x-csrf-token'], undefined);
+    assert.equal(targetHeaders['x-custom'], 'keep');
+  } finally {
+    origin.close();
+    target.close();
+  }
+});
+
+test('QQClient.deliver 会发送推文里的全部视频而不是只发第一段', async () => {
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const cfg = baseConfig({
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', sendImages: false, maxVideoMB: 200 },
+    });
+    const qq = new QQClient(cfg, captureLogger());
+    const sentUrls = [];
+    qq.downloadBinary = async (urls) => {
+      sentUrls.push(urls[0]);
+      return { buffer: Buffer.from('mp4'), name: 'v.mp4' };
+    };
+    qq.uploadGroupFileBuffer = async () => 'FILE_VIDEO';
+    qq.sendGroupMarkdown = async () => {};
+    qq.sendGroupMedia = async () => {};
+
+    const r = await qq.deliver('GROUP', 'text', [], {
+      style: 'markdown',
+      sendImages: false,
+      videos: [
+        { url: 'https://video.twimg.com/v1.mp4', variants: [{ url: 'https://video.twimg.com/v1.mp4', bitrate: 0 }] },
+        { url: 'https://video.twimg.com/v2.mp4', variants: [{ url: 'https://video.twimg.com/v2.mp4', bitrate: 0 }] },
+      ],
+      markdownBuilder: () => '# card',
+    });
+    assert.equal(r.videos, 2);
+    assert.deepEqual(sentUrls, ['https://video.twimg.com/v1.mp4', 'https://video.twimg.com/v2.mp4']);
   } finally {
     server.close();
   }
