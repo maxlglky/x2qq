@@ -8,11 +8,12 @@ import { stripLeadingMentions } from './tweet.js';
 export function formatTweet(tweet, cfg) {
   const name = cfg.x.displayName || tweet.author || 'X';
   const compact = cfg.forward.compact !== false;
-  const time = tweet.published
+  const rawTime = tweet.published
     ? compact
       ? formatShortTime(tweet.published, cfg.forward.timeZone)
       : formatFooterTime(tweet.published, cfg.forward.timeZone)
     : '';
+  const time = rawTime && tweet.isEdited ? `编辑于${rawTime}` : rawTime;
 
   const marks = [];
   if (tweet.isReply) marks.push('回复');
@@ -582,7 +583,10 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
   const stamp = tweet.published || ctx.repost?.time;
   if (stamp) {
     const mt = formatFooterTime(stamp, cfg.forward.timeZone);
-    if (mt) meta.push(mt);
+    if (mt) {
+      const edited = ctx.isEdited === true || tweet.isEdited === true;
+      meta.push(edited ? `编辑于${mt}` : mt);
+    }
   }
   if (cfg.forward.includeLink !== false && tweet.link) {
     meta.push(`[查看原帖 ↗](${tweet.link})`);

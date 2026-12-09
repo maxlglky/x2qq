@@ -7,6 +7,7 @@ import {
   extractEntityHashtags,
   extractPhotoTags,
   fetchXCookie,
+  isEditedTweet,
   userInfo,
 } from './xgraphql.js';
 import { fetchTweetDetail, resolveRepost } from './fx.js';
@@ -100,7 +101,14 @@ export class Poller {
    */
   async fetchTweetExtras(acfg, tweetId) {
     const id = String(tweetId || '').replace(/^x:/, '');
-    const empty = { photoTags: [], card: null, article: null, verified: null, hashtags: [] };
+    const empty = {
+      photoTags: [],
+      card: null,
+      article: null,
+      verified: null,
+      hashtags: [],
+      isEdited: false,
+    };
     if (!id) return empty;
     if (this.photoTagCache.has(id)) return this.photoTagCache.get(id);
     try {
@@ -124,6 +132,7 @@ export class Poller {
         verified: userRes ? userInfo(userRes).verified : null,
         // X 官方认定的标签（比正则准，见 extractEntityHashtags）
         hashtags: extractEntityHashtags(result),
+        isEdited: isEditedTweet(result),
       };
       if (this.photoTagCache.size > 500) this.photoTagCache.clear();
       this.photoTagCache.set(id, extras);
@@ -696,6 +705,9 @@ export class Poller {
                   photoTags: mainPhotoTags,
                   cardSource,
                   hashtags: extras.hashtags,
+                  isEdited: repost
+                    ? Boolean(extras.isEdited)
+                    : Boolean(displayTweet?.isEdited || extras.isEdited),
                 }),
               arkBuilder: (imageUrl) => buildArkCard(tweet, acfg, imageUrl),
             },
@@ -939,6 +951,9 @@ export class Poller {
           photoTags: mainPhotoTags,
           cardSource,
           hashtags: extras.hashtags,
+          isEdited: repost
+            ? Boolean(extras.isEdited)
+            : Boolean(displayTweet?.isEdited || extras.isEdited),
         }),
       arkBuilder: (imageUrl) => buildArkCard(tweet, acfg, imageUrl),
     });

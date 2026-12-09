@@ -83,6 +83,7 @@ export function toTweet(item, cfg = {}) {
     isReply,
     replyTo: item.replyTo || '',
     replyToStatusId: item.replyToStatusId || '',
+    isEdited: item.isEdited === true,
   };
 }
 

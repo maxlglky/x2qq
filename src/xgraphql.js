@@ -412,6 +412,8 @@ export class XCookieClient {
         responsive_web_graphql_timeline_navigation_enabled: true,
         longform_notetweets_inline_media_enabled: true,
         responsive_web_enhance_cards_enabled: false,
+        // 开启后时间线节点才会带 edit_control，用于识别推文是否经过编辑
+        responsive_web_edit_tweet_api_enabled: true,
       },
     );
   }
@@ -441,6 +443,7 @@ export class XCookieClient {
         responsive_web_graphql_timeline_navigation_enabled: true,
         longform_notetweets_inline_media_enabled: true,
         responsive_web_enhance_cards_enabled: false,
+        responsive_web_edit_tweet_api_enabled: true,
       },
     );
   }
@@ -598,6 +601,19 @@ export function userInfo(userResult = {}) {
   };
 }
 
+/**
+ * 判断推文节点是否为「编辑后的版本」（X 蓝标编辑推文后会分配新的 rest_id，
+ * 并在 edit_control 中保留 initial_tweet_id 与历次编辑的 edit_tweet_ids）。
+ */
+export function isEditedTweet(tweet) {
+  const ec = tweet?.edit_control;
+  if (!ec || typeof ec !== 'object') return false;
+  const id = String(tweet?.rest_id || tweet?.legacy?.id_str || '');
+  if (ec.initial_tweet_id && id && String(ec.initial_tweet_id) !== id) return true;
+  const ids = ec.edit_control_initial?.edit_tweet_ids || ec.edit_tweet_ids;
+  return Array.isArray(ids) && ids.length > 1 && Boolean(id && String(ids[0]) !== id);
+}
+
 /** 把 GraphQL 的推文节点转成我们内部统一的 items。 */
 export function xTweetToItem(node, screenName) {
   if (!node) return null;
@@ -651,6 +667,7 @@ export function xTweetToItem(node, screenName) {
     isReply: Boolean(legacy.in_reply_to_status_id_str || legacy.in_reply_to_screen_name),
     replyTo: legacy.in_reply_to_screen_name || '',
     replyToStatusId: legacy.in_reply_to_status_id_str || '',
+    isEdited: isEditedTweet(tweet),
   };
 }
 

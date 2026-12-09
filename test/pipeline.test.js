@@ -2964,3 +2964,139 @@ test('QQClient.deliver 会发送推文里的全部视频而不是只发第一段
     server.close();
   }
 });
+
+test('编辑过的推文：识别 edit_control 并在页脚日期前加「编辑于」', async () => {
+  // 1. xTweetToItem：未编辑为 false，编辑后的新版本为 true
+  const initialNode = {
+    rest_id: '2130666016078487762',
+    edit_control: {
+      edit_tweet_ids: ['2130666016078487762'],
+    },
+    core: { user_results: { result: { legacy: { name: '倉知玲鳳', screen_name: 'kurachireo' } } } },
+    legacy: {
+      id_str: '2130666016078487762',
+      full_text: '初始正文',
+      created_at: new Date('2026-10-28T12:00:00Z').toUTCString(),
+    },
+  };
+  assert.equal(xTweetToItem(initialNode, 'kurachireo').isEdited, false);
+
+  const editedNode = {
+    rest_id: '2130667110045212713',
+    edit_control: {
+      initial_tweet_id: '2130666016078487762',
+      edit_control_initial: {
+        edit_tweet_ids: ['2130666016078487762', '2130667110045212713'],
+      },
+    },
+    core: { user_results: { result: { legacy: { name: '倉知玲鳳', screen_name: 'kurachireo' } } } },
+    legacy: {
+      id_str: '2130667110045212713',
+      full_text: '编辑后的正文',
+      created_at: new Date('2026-10-28T12:06:00Z').toUTCString(),
+    },
+  };
+  assert.equal(xTweetToItem(editedNode, 'kurachireo').isEdited, true);
+
+  // 2. formatTweetMarkdown 页脚渲染：编辑后为「编辑于2026-10-28，20:06｜[查看原帖 ↗](…)」
+  const mdCfg = baseConfig({
+    forward: { style: 'markdown', includeLink: true, timeZone: 'Asia/Shanghai' },
+  });
+  const normalMd = formatTweetMarkdown(
+    {
+      text: '普通推文',
+      link: 'https://x.com/kurachireo/status/2130666016078487762',
+      published: new Date('2026-10-28T12:06:00Z'),
+      isEdited: false,
+    },
+    mdCfg,
+    { translatedText: '普通推文译文', translateBy: 'X' },
+  );
+  assert.ok(
+    normalMd.includes('由X自动翻译\n2026-10-28，20:06｜[查看原帖 ↗](https://x.com/kurachireo/status/2130666016078487762)'),
+  );
+
+  const editedMd = formatTweetMarkdown(
+    {
+      text: '编辑后的正文',
+      link: 'https://x.com/kurachireo/status/2130667110045212713',
+      published: new Date('2026-10-28T12:06:00Z'),
+      isEdited: true,
+    },
+    mdCfg,
+    { translatedText: '编辑后的译文', translateBy: 'X' },
+  );
+  assert.ok(
+    editedMd.includes('由X自动翻译\n编辑于2026-10-28，20:06｜[查看原帖 ↗](https://x.com/kurachireo/status/2130667110045212713)'),
+  );
+
+  // 3. 端到端：编辑后生成新 id 照常推送，卡片页脚带上「编辑于」
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-edit-'));
+  const feed = join(dir, 'feed.json');
+  const now = new Date();
+  await writeFile(
+    feed,
+    JSON.stringify([
+      {
+        id: 'x:2130666016078487762',
+        text: '初始正文',
+        link: 'https://x.com/kurachireo/status/2130666016078487762',
+        published: now.toISOString(),
+        isEdited: false,
+      },
+    ]),
+    'utf8',
+  );
+
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const cfg = baseConfig({
+      file: feed,
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', sendImages: false, maxPushAgeHours: 6, timeZone: 'Asia/Shanghai' },
+    });
+    const store = new Store(join(dir, 'state.json'));
+    await store.load();
+    store.addGroup('GROUP_1', { enabled: true });
+    const qq = new QQClient(cfg, captureLogger());
+    const cards = [];
+    qq.deliver = async (_g, _text, _imgs, opts) => {
+      cards.push(opts.markdownBuilder({}));
+      return { text: true, images: 0, errors: [] };
+    };
+    const poller = new Poller({ cfg, qq, store, logger: captureLogger(), request });
+    poller.tweetDetail = async () => null;
+    poller.fetchTweetExtras = async () => ({
+      photoTags: [],
+      card: null,
+      article: null,
+      verified: null,
+      hashtags: [],
+      isEdited: false,
+    });
+
+    const r1 = await poller.tickAccount({ key: 'kurachireo', ...cfg.x });
+    assert.equal(r1.sent, 1);
+    assert.ok(!cards[0].includes('编辑于'), '初版不应带「编辑于」');
+
+    await writeFile(
+      feed,
+      JSON.stringify([
+        {
+          id: 'x:2130667110045212713',
+          text: '编辑后的正文',
+          link: 'https://x.com/kurachireo/status/2130667110045212713',
+          published: new Date(now.getTime() + 5 * 60_000).toISOString(),
+          isEdited: true,
+        },
+      ]),
+      'utf8',
+    );
+
+    const r2 = await poller.tickAccount({ key: 'kurachireo', ...cfg.x });
+    assert.equal(r2.sent, 1, '编辑后的新 id 应照常推送');
+    assert.ok(cards[1].includes('编辑于'), '编辑后的卡片页脚应带「编辑于」');
+  } finally {
+    server.close();
+  }
+});
