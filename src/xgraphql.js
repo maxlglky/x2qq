@@ -734,7 +734,7 @@ export async function fetchXCookie(cfg, { request, logger, stateFile, meta }) {
       }
       items = [...merged.values()];
     } catch (err) {
-      if (logger) logger.warn(`拉取回复时间线失败（只推主时间线）: ${err.message}`);
+      if (logger) logger.warn(`[${handle}] 拉取回复时间线失败（仅推主时间线）：${err.message}`);
     }
   }
 

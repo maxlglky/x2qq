@@ -354,6 +354,13 @@ export function imageFallbackUrls(url) {
   return ['4096x4096', 'large', 'medium'].map((n) => imageVariantUrl(src, n));
 }
 
+/** 日志里统一展示目标会话：私聊标「私聊 c2c:xxx」，群聊标「群 xxx」。 */
+export function targetLabel(openid) {
+  const id = String(openid || '').trim();
+  if (!id) return '未知会话';
+  return id.startsWith('c2c:') ? `私聊 ${id}` : `群 ${id}`;
+}
+
 /** 解析 "1.5m" / "30s" / "2h" 这类时长；纯数字按秒处理。 */
 export function parseDuration(value, fallbackMs) {
   if (value === undefined || value === null) return fallbackMs;

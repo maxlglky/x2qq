@@ -244,7 +244,7 @@ export class QQClient {
         out.avatar = uploaded.url;
         break;
       } catch (err) {
-        this.logger.warn(`头像上传失败（${candidate.slice(0, 60)}）: ${err.message}`);
+        this.logger.warn(`头像上传失败（${candidate.slice(0, 60)}）：${err.message}`);
       }
     }
     // 只想要徽章（没有给任何头像候选）时不该报「拿不到头像」
@@ -358,7 +358,7 @@ export class QQClient {
       }
       return dropped;
     } catch (err) {
-      this.logger.debug(`素材缓存核对失败: ${err.message}`);
+      this.logger.debug(`素材缓存核对失败：${err.message}`);
       return 0;
     }
   }
@@ -405,7 +405,7 @@ export class QQClient {
           if (img.url) deletedUrls.add(img.url);
           removed += 1;
         } catch (err) {
-          this.logger.debug(`素材删除失败（${img.image_id}）: ${err.message}`);
+          this.logger.debug(`素材删除失败（${img.image_id}）：${err.message}`);
         }
       }
       if (!removed) return 0;
@@ -427,7 +427,7 @@ export class QQClient {
       this.logger.info(`素材回收：库内 ${total} 张，按时间从旧到新删了 ${removed} 张`);
       return removed;
     } catch (err) {
-      this.logger.warn(`素材回收失败: ${err.message}`);
+      this.logger.warn(`素材回收失败：${err.message}`);
       return 0;
     }
   }
@@ -460,7 +460,7 @@ export class QQClient {
             height: Math.max(1, Math.round(dims.height * scale)),
           };
         } catch (err) {
-          this.logger.warn(`图片处理失败: ${err.message}`);
+          this.logger.warn(`图片处理失败：${err.message}`);
         }
       }
     };

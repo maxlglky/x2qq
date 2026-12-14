@@ -40,6 +40,7 @@ import {
   imageDimensions,
   originalImageUrl,
   readJson,
+  targetLabel,
   truncate,
   videoFileName,
   writeJsonAtomic,
@@ -3227,4 +3228,10 @@ test('单条推文视频转发上限（maxVideos）：超限时只发前 N 段�
   } finally {
     server.close();
   }
+});
+
+test('targetLabel 区分私聊与群聊会话标签', () => {
+  assert.equal(targetLabel('c2c:ABC123'), '私聊 c2c:ABC123');
+  assert.equal(targetLabel('GROUP_OPENID_1'), '群 GROUP_OPENID_1');
+  assert.equal(targetLabel(''), '未知会话');
 });

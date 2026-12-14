@@ -90,7 +90,7 @@ export async function translateWithApi(text, apiCfg = {}, { request = requestJso
   const content = data?.choices?.[0]?.message?.content;
   const out = cleanTranslation(content);
   if (!out) throw new Error('翻译接口没有返回内容');
-  logger?.debug?.(`大模型翻译完成：${source.length} 字 -> ${out.length} 字`);
+  logger?.debug?.(`大模型翻译完成：${source.length} 字 → ${out.length} 字`);
   return out;
 }
 

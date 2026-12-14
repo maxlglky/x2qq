@@ -44,7 +44,7 @@ export class GroupWatcher {
 
   start() {
     this.stopped = false;
-    this.run().catch((err) => this.logger.error(`群事件监听退出: ${err.message}`));
+    this.run().catch((err) => this.logger.error(`群事件监听退出：${err.message}`));
   }
 
   stop() {
@@ -64,7 +64,7 @@ export class GroupWatcher {
         await this.connectOnce();
       } catch (err) {
         if (this.stopped) break;
-        this.logger.warn(`群事件监听中断: ${err.message}`);
+        this.logger.warn(`群事件监听中断：${err.message}`);
       }
       if (this.stopped) break;
       // 只有「连上之后稳定跑了一段时间」才把退避清零。
@@ -117,7 +117,7 @@ export class GroupWatcher {
         try {
           ws.send(JSON.stringify(payload));
         } catch (err) {
-          this.logger.warn(`发送网关数据失败: ${err.message}`);
+          this.logger.warn(`发送网关数据失败：${err.message}`);
         }
       };
 
@@ -198,7 +198,7 @@ export class GroupWatcher {
     switch (type) {
       case 'READY':
         markReady();
-        this.logger.info(`群事件监听已就绪 (session=${d.session_id || '-'})`);
+        this.logger.info(`群事件监听已就绪（session=${d.session_id || '-'}）`);
         this.onReady();
         break;
       case 'RESUMED':
@@ -207,11 +207,11 @@ export class GroupWatcher {
         break;
       case 'GROUP_ADD_ROBOT':
         if (!d.group_openid) break;
-        this.logger.info(`机器人被加入群: ${d.group_openid}`);
+        this.logger.info(`机器人被加入群 ${d.group_openid}`);
         // 回调里要读写 state.json，抛错会变成 unhandledRejection（Node 默认直接退出进程），
         // 这里统一兜住，别让「登记入群」失败把整个机器人带崩
         Promise.resolve(this.onAdd(d.group_openid, { source: 'GROUP_ADD_ROBOT' })).catch((err) =>
-          this.logger.error(`处理入群事件失败: ${err.message}`),
+          this.logger.error(`处理入群事件失败：${err.message}`),
         );
         break;
       case 'GROUP_AT_MESSAGE_CREATE':
@@ -224,7 +224,7 @@ export class GroupWatcher {
             author: d.author?.member_openid || d.author?.id,
             type,
           }),
-        ).catch((err) => this.logger.error(`处理群指令失败: ${err.message}`));
+        ).catch((err) => this.logger.error(`处理群指令失败：${err.message}`));
         break;
       case 'C2C_MESSAGE_CREATE': {
         const uid = d.author?.user_openid || d.author?.id;
@@ -237,18 +237,18 @@ export class GroupWatcher {
             author: uid,
             type,
           }),
-        ).catch((err) => this.logger.error(`处理私聊指令失败: ${err.message}`));
+        ).catch((err) => this.logger.error(`处理私聊指令失败：${err.message}`));
         break;
       }
       case 'GROUP_DEL_ROBOT':
         if (!d.group_openid) break;
-        this.logger.info(`机器人被移出群: ${d.group_openid}`);
+        this.logger.info(`机器人被移出群 ${d.group_openid}`);
         Promise.resolve(this.onRemove(d.group_openid)).catch((err) =>
-          this.logger.error(`处理移出群事件失败: ${err.message}`),
+          this.logger.error(`处理移出群事件失败：${err.message}`),
         );
         break;
       default:
-        this.logger.info(`网关事件: ${type}`);
+        this.logger.info(`网关事件：${type}`);
         break;
     }
   }

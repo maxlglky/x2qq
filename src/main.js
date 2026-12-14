@@ -22,7 +22,7 @@ import { Poller } from './poller.js';
 import { QQClient } from './qq.js';
 import { Store } from './store.js';
 import { translateConfig } from './translate.js';
-import { createLogger, readJson, truncate } from './util.js';
+import { createLogger, readJson, targetLabel, truncate } from './util.js';
 import { XCookieClient, extractTimelineItems } from './xgraphql.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -268,12 +268,12 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     const r = await poller.sendTweetToGroup(latestPick.account, latestPick.tweet, openid, {
       replyTo: { msgId, seq: 1 },
     });
-    if (r?.errors?.length) logger.warn(`/最新 部分失败: ${r.errors.join('; ')}`);
+    if (r?.errors?.length) logger.warn(`/最新 部分失败：${r.errors.join('；')}`);
     logger.info(
-      `会话 ${openid} 拉取最新推文：${latestPick.account.handle || latestPick.account.key} ${latestPick.tweet.link}`,
+      `${targetLabel(openid)} 拉取最新推文：[${latestPick.account.handle || latestPick.account.key}] ${latestPick.tweet.link}`,
     );
   } catch (err) {
-    logger.warn(`拉取最新推文失败: ${err.message}`);
+    logger.warn(`拉取最新推文失败：${err.message}`);
     try {
       await qq.sendGroupReply(openid, `拉取失败：${err.message}`, msgId, 1);
     } catch {
@@ -361,10 +361,10 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     const r = await poller.sendTweetToGroup(account, tweet, openid, {
       replyTo: { msgId, seq: 1 },
     });
-    if (r?.errors?.length) logger.warn(`/转推 部分失败: ${r.errors.join('; ')}`);
-    logger.info(`会话 ${openid} 手动转推 ${id}（${account.handle || account.key}）`);
+    if (r?.errors?.length) logger.warn(`/转推 部分失败：${r.errors.join('；')}`);
+    logger.info(`${targetLabel(openid)} 手动转推 ${id}（${account.handle || account.key}）`);
   } catch (err) {
-    logger.warn(`手动转推失败: ${err.message}`);
+    logger.warn(`手动转推失败：${err.message}`);
     try {
       await qq.sendGroupReply(openid, `转推失败：${err.message}`, msgId, 1);
     } catch {
@@ -388,12 +388,16 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
     onAdd: async (openid, meta) => {
       const added = store.addGroup(openid, { ...meta, enabled: false });
       await store.save();
-      logger.info(added ? `机器人入群，已登记（未开启推送）: ${openid}` : `群已在名单: ${openid}`);
+      logger.info(
+        added
+          ? `机器人入群，已登记（未开启推送）：${targetLabel(openid)}`
+          : `已在名单：${targetLabel(openid)}`,
+      );
     },
     onRemove: async (openid) => {
       if (store.removeGroup(openid)) {
         await store.save();
-        logger.info(`群已移除: ${openid}`);
+        logger.info(`已移除：${targetLabel(openid)}`);
       }
     },
     onMessage: async (openid, msg) => {
@@ -403,7 +407,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       // 「/回复 开」「/转贴 关」不带账号时作用于本会话全部已订阅账号
       const kindCmd = parseItemToggle(norm);
       if (kindCmd) {
-        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令（${targetLabel(openid)}）：${JSON.stringify(msg.content)}`);
         const { kind, kindName, account, toggle, bulk, wantOn } = kindCmd;
         const verb = kindName;
         const target = account ? resolveAccount(cfg.accounts, account) : null;
@@ -422,8 +426,9 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
             replyText = wantOn
               ? `✅ 已开启全部 ${subs.length} 个已订阅账号的「${kindName}」转发：${subs.join('、')}`
               : `🔕 已关闭全部 ${subs.length} 个已订阅账号的「${kindName}」转发：${subs.join('、')}`;
+            const subHandles = subs.map((key) => cfg.accounts.find((a) => a.key === key)?.handle || key);
             logger.info(
-              `会话 ${openid} 全部已订阅账号 ${kindName} -> ${wantOn ? '开' : '关'}（${subs.join(',')}）`,
+              `${targetLabel(openid)} 全部已订阅账号 ${kindName}转发 → ${wantOn ? '开' : '关'}（${subHandles.join('，')}）`,
             );
           }
         } else if (target && toggle) {
@@ -432,7 +437,9 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           replyText = wantOn
             ? `✅ 已开启 ${target.key}（${target.displayName}）的「${kindName}」转发`
             : `🔕 已关闭 ${target.key}（${target.displayName}）的「${kindName}」转发`;
-          logger.info(`会话 ${openid} ${target.key} ${kindName} -> ${wantOn ? '开' : '关'}`);
+          logger.info(
+            `${targetLabel(openid)} [${target.handle || target.key}] ${kindName}转发 → ${wantOn ? '开' : '关'}`,
+          );
         } else {
           // 只列本会话已订阅的账号，没订阅的不显示
           const names = {};
@@ -446,7 +453,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
 
         if (commands.reply !== false && msg.msgId) {
           qq.sendGroupReply(openid, replyText, msg.msgId).catch((err) =>
-            logger.warn(`指令回复失败: ${err.message}`),
+            logger.warn(`指令回复失败：${err.message}`),
           );
         }
         return;
@@ -455,7 +462,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       // 「/翻译 开」「/翻译 关」是群级开关，先单独处理
       const trMatch = norm.match(/^\/?翻译(?:\s+(开|开启|启用|on|关|关闭|停用|off))?$/);
       if (trMatch) {
-        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令（${targetLabel(openid)}）：${JSON.stringify(msg.content)}`);
         const arg = trMatch[1] || '';
         const wantOn = ['开', '开启', '启用', 'on'].includes(arg);
         const wantOff = ['关', '关闭', '停用', 'off'].includes(arg);
@@ -471,7 +478,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           replyText = wantOn
             ? `✅ 已开启翻译：之后推送的推文会使用${providerDesc}。`
             : '🔕 已关闭翻译：之后推送的推文保留原文。';
-          logger.info(`群 ${openid} 翻译开关 -> ${wantOn ? '开' : '关'}`);
+          logger.info(`${targetLabel(openid)} 翻译开关 → ${wantOn ? '开' : '关'}`);
         } else {
           const here = String(openid).startsWith('c2c:') ? '本会话' : '本群';
           replyText = store.isTranslateOn(openid)
@@ -480,7 +487,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         }
         if (commands.reply !== false && msg.msgId) {
           qq.sendGroupReply(openid, replyText, msg.msgId).catch((err) =>
-            logger.warn(`指令回复失败: ${err.message}`),
+            logger.warn(`指令回复失败：${err.message}`),
           );
         }
         return;
@@ -489,7 +496,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       // 「/推广 开」「/推广 关」：关掉后新推会先让大模型判断是不是推广内容
       const promoMatch = norm.match(/^\/?推广(?:\s+(开|开启|启用|on|关|关闭|停用|off))?$/);
       if (promoMatch) {
-        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令（${targetLabel(openid)}）：${JSON.stringify(msg.content)}`);
         const arg = promoMatch[1] || '';
         const wantOn = ['开', '开启', '启用', 'on'].includes(arg);
         const wantOff = ['关', '关闭', '停用', 'off'].includes(arg);
@@ -500,7 +507,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           replyText = wantOn
             ? '✅ 已开启推广内容转发：之后不再做推广判定，所有新推都会推。'
             : '🔕 已关闭推广内容转发：新推会先让大模型判断，是推广内容就不推。\n（需要 translate.provider = api，否则判定会跳过）';
-          logger.info(`会话 ${openid} 推广转发 -> ${wantOn ? '开' : '关'}`);
+          logger.info(`${targetLabel(openid)} 推广转发 → ${wantOn ? '开' : '关'}`);
         } else {
           const here = String(openid).startsWith('c2c:') ? '本会话' : '本群';
           replyText = store.isPromoOn(openid)
@@ -509,7 +516,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         }
         if (commands.reply !== false && msg.msgId) {
           qq.sendGroupReply(openid, replyText, msg.msgId).catch((err) =>
-            logger.warn(`指令回复失败: ${err.message}`),
+            logger.warn(`指令回复失败：${err.message}`),
           );
         }
         return;
@@ -517,7 +524,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
 
       // 「/转推 <推文id>」：立刻把这条推文发出来（不看订阅、不看新旧）
       if (matchKeyword(msg.content, retweetWords)) {
-        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令（${targetLabel(openid)}）：${JSON.stringify(msg.content)}`);
         await replyTweet({
           cfg,
           qq,
@@ -536,9 +543,9 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
 
       // 大群开了「全量消息」会收到每条聊天，只在命中指令时打 info 日志
       if (enable || disable || latest) {
-        logger.info(`收到指令 [${openid}] ${JSON.stringify(msg.content)}`);
+        logger.info(`收到指令（${targetLabel(openid)}）：${JSON.stringify(msg.content)}`);
       } else {
-        logger.debug(`收到群消息 [${openid}] ${JSON.stringify(msg.content)}`);
+        logger.debug(`收到消息（${targetLabel(openid)}）：${JSON.stringify(msg.content)}`);
       }
 
       if (!enable && !disable && !latest) {
@@ -603,7 +610,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
       }
       await store.save();
       logger.info(
-        `群 ${openid} ${enable ? '订阅' : '退订'} ${account.handle || account.key}（${account.displayName}）`,
+        `${targetLabel(openid)} ${enable ? '订阅' : '退订'} [${account.handle || account.key}]（${account.displayName}）`,
       );
 
       let greet = null;
@@ -611,14 +618,14 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         try {
           greet = await poller.subscribeGreet(account, openid);
           if (greet.delivered) {
-            logger.info(`已向群 ${openid} 推送 ${account.handle || account.key} 的最新一条推文`);
+            logger.info(`已向 ${targetLabel(openid)} 推送 [${account.handle || account.key}] 的最新一条推文`);
           } else {
             logger.info(
-        `订阅 ${account.handle || account.key}：最新推文未能送达，已把 ${greet.total} 条历史标记为已读`,
-      );
+              `[${account.handle || account.key}] 订阅欢迎推文未能送达，已把 ${greet.total} 条历史标记为已读`,
+            );
           }
         } catch (err) {
-          logger.warn(`订阅欢迎推送失败（不影响后续推送）: ${err.message}`);
+          logger.warn(`订阅欢迎推送失败（不影响后续推送）：${err.message}`);
         }
       }
 
@@ -650,7 +657,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           ? `✅ 已订阅 ${account.displayName}\n有新推会发到${isC2C ? '这里' : '本群'}；发「/退订 ${account.key}」可取消。${greetLine}${hint}`
           : `🔕 已退订 ${account.displayName}`;
         qq.sendGroupReply(openid, text, msg.msgId).catch((err) =>
-          logger.warn(`指令回复失败: ${err.message}`),
+          logger.warn(`指令回复失败：${err.message}`),
         );
       }
     },
@@ -680,7 +687,7 @@ async function cmdOnce(args) {
   const dryRun = args.includes('--dry-run');
   if (dryRun) logger.info('dry-run 模式：只打印，不发送');
   const result = await poller.tick({ seed, dryRun });
-  logger.info(`本轮结果: ${JSON.stringify(result)}`);
+  logger.info(`本轮结果：${JSON.stringify(result)}`);
   return 0;
 }
 
@@ -692,7 +699,7 @@ async function acquireSingleInstance(logger) {
     if (prev?.pid) {
       try {
         process.kill(prev.pid, 0);
-        logger.error(`已有实例在运行 (pid=${prev.pid}，启动于 ${prev.startedAt})，本进程退出`);
+        logger.error(`已有实例在运行（pid=${prev.pid}，启动于 ${prev.startedAt}），本进程退出`);
         return null;
       } catch (err) {
         // 只有 ESRCH（找不到进程）才算旧进程已死。
@@ -701,7 +708,7 @@ async function acquireSingleInstance(logger) {
         // 以前这里 catch 掉全部错误，会误判成「已死」而启动第二个实例。
         if (err.code === 'EPERM') {
           logger.error(
-            `已有实例在运行 (pid=${prev.pid}，启动于 ${prev.startedAt})，本进程无权限确认但进程存在，本进程退出`,
+            `已有实例在运行（pid=${prev.pid}，启动于 ${prev.startedAt}），本进程无权限确认但进程存在，本进程退出`,
           );
           return null;
         }
@@ -760,7 +767,7 @@ async function cmdRun() {
       try {
         await poller.tickAccount(account, { seed: true });
       } catch (err) {
-        logger.warn(`账号 ${key} 初始化已读失败: ${err.message}`);
+        logger.warn(`[${account.handle || key}] 初始化已读失败：${err.message}`);
       }
     }
   }
@@ -768,7 +775,7 @@ async function cmdRun() {
     const n = await poller.primeRecent(10);
     if (n) logger.info(`已预热最近 ${n} 条推文`);
   } catch (err) {
-    logger.warn(`预热最近推文失败: ${err.message}`);
+    logger.warn(`预热最近推文失败：${err.message}`);
   }
   await poller.runLoop();
   return 0;
@@ -786,7 +793,7 @@ async function cmdProbe(args) {
     else if (flag === '--handle' && value) cfg.x.handle = value;
   }
 
-  logger.info(`provider=${cfg.x.provider} proxy=${cfg.net.proxy || '(无)'} handle=@${cfg.x.handle}`);
+  logger.info(`provider=${cfg.x.provider} proxy=${cfg.net.proxy || '（无）'} handle=@${cfg.x.handle}`);
   const poller = new Poller({ cfg, qq: null, store: null, logger, request });
   const collected = await poller.collectTweets();
   logger.info(`解析到 ${collected.length} 条有效推文（已按转推/回复/时效过滤）`);
@@ -871,7 +878,7 @@ async function cmdSendTweet(args) {
   cfg.x = { ...cfg.x, ...account };
   const url = args.find((a) => /x\.com|twitter\.com/.test(a));
   if (!url) {
-    logger.error('用法: node src/main.js send-tweet <推文链接> [--group <openid>]');
+    logger.error('用法：node src/main.js send-tweet <推文链接> [--group <openid>]');
     return 1;
   }
   const statusId = url.match(/status\/(\d+)/)?.[1];
@@ -882,7 +889,7 @@ async function cmdSendTweet(args) {
 
   const detail = await fetchTweetDetail(statusId);
   if (!detail) {
-    logger.error(`fxtwitter 拉取失败: ${statusId}`);
+    logger.error(`fxtwitter 拉取失败：${statusId}`);
     return 1;
   }
 
@@ -947,11 +954,13 @@ async function cmdXprobe() {
     logger.error('没有配置 net.xCookie（浏览器里的 auth_token）');
     return 1;
   }
-  logger.info(`cookie: auth_token ${client.cookie.authToken ? '已读取' : '缺失'}${client.cookie.ct0 ? ' + ct0' : '（无 ct0）'}`);
+  logger.info(
+    `cookie：auth_token ${client.cookie.authToken ? '已读取' : '缺失'}${client.cookie.ct0 ? ' + ct0' : '（无 ct0）'}`,
+  );
 
   await client.ensureQueryIds();
   logger.info(
-    `queryId: UserTweets=${client.queryIds.UserTweets} UserByScreenName=${client.queryIds.UserByScreenName}`,
+    `queryId：UserTweets=${client.queryIds.UserTweets} UserByScreenName=${client.queryIds.UserByScreenName}`,
   );
 
   for (const account of cfg.accounts) {
@@ -971,7 +980,7 @@ async function cmdXprobe() {
         console.log(`    ${(it.text || '').slice(0, 50).replace(/\n/g, ' ')}`);
       }
     } catch (err) {
-      logger.error(`[${account.handle || account.key}] 失败: ${err.message}`);
+      logger.error(`[${account.handle || account.key}] 失败：${err.message}`);
     }
   }
   return 0;
@@ -1044,27 +1053,27 @@ async function cmdGroups(args) {
   const daemonPid = await runningInstancePid();
   if (daemonPid && ['add', 'enable', 'disable', 'remove'].includes(action)) {
     logger.warn(
-      `检测到常驻进程正在运行 (pid=${daemonPid})：命令行改的群状态可能被它下一次保存覆盖。` +
+      `检测到常驻进程正在运行（pid=${daemonPid}）：命令行改的群状态可能被它下一次保存覆盖。` +
         '要让改动生效，请先停止守护进程再执行本命令，或在群里用指令（订阅/退订）修改。',
     );
   }
   if (action === 'add' && openid) {
     store.addGroup(openid, { source: 'manual', enabled: true });
     await store.save();
-    logger.info(`已手动添加并开启推送: ${openid}`);
+    logger.info(`已手动添加并开启推送：${targetLabel(openid)}`);
   } else if (action === 'enable' && openid) {
     store.addGroup(openid, { source: 'manual' });
     store.setEnabled(openid, true);
     await store.save();
-    logger.info(`已开启推送: ${openid}`);
+    logger.info(`已开启推送：${targetLabel(openid)}`);
   } else if (action === 'disable' && openid) {
     store.setEnabled(openid, false);
     await store.save();
-    logger.info(`已关闭推送: ${openid}`);
+    logger.info(`已关闭推送：${targetLabel(openid)}`);
   } else if (action === 'remove' && openid) {
     const removed = store.removeGroup(openid);
     await store.save();
-    logger.info(removed ? `已移除: ${openid}` : '该群不在名单里');
+    logger.info(removed ? `已移除：${targetLabel(openid)}` : '该群不在名单里');
   }
   printGroups(store, logger);
   return 0;

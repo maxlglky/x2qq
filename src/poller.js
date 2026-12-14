@@ -13,7 +13,7 @@ import {
 import { fetchTweetDetail, resolveRepost } from './fx.js';
 import { buildArkCard, formatTweet, formatTweetMarkdown } from './format.js';
 import { classifyPromo, translateConfig, translateWithApi } from './translate.js';
-import { originalImageUrl, sleep, videoFileName } from './util.js';
+import { originalImageUrl, sleep, targetLabel, videoFileName } from './util.js';
 
 /**
  * 轮询多个账号的推文源 → 去重 → 推送给「订阅了该账号」的群。
@@ -138,7 +138,7 @@ export class Poller {
       this.photoTagCache.set(id, extras);
       return extras;
     } catch (err) {
-      this.logger.debug?.(`取推文附加信息失败（跳过）: ${err.message}`);
+      this.logger.debug?.(`取推文附加信息失败（跳过）：${err.message}`);
       return empty;
     }
   }
@@ -238,7 +238,7 @@ export class Poller {
       }
       return text;
     } catch (err) {
-      this.logger.warn(`翻译失败（本条用原文）: ${err.message}`);
+      this.logger.warn(`翻译失败（本条用原文）：${err.message}`);
       return '';
     }
   }
@@ -261,7 +261,7 @@ export class Poller {
         });
         if (out) return { text: out, by };
       } catch (err) {
-        this.logger.warn(`大模型翻译失败，回退到 X 自动翻译: ${err.message}`);
+        this.logger.warn(`大模型翻译失败，回退到 X 自动翻译：${err.message}`);
       }
     }
 
@@ -308,7 +308,7 @@ export class Poller {
         { photos },
       );
     } catch (err) {
-      this.logger.warn(`拉取原推失败（不影响主卡片）: ${err.message}`);
+      this.logger.warn(`拉取原推失败（不影响主卡片）：${err.message}`);
       return null;
     }
   }
@@ -454,10 +454,10 @@ export class Poller {
         // 单次失败多半是代理抖动（已自动重试过），连续失败才算真出问题
         if (times === 1) {
           this.logger.warn(
-            `账号 ${logName} 本轮拉取失败（${err.message}），下一轮会自动再试；连续失败 3 次以上再排查网络/cookie`,
+            `[${logName}] 本轮拉取失败（${err.message}），下一轮会自动再试；连续失败 3 次以上再排查网络/cookie`,
           );
         } else {
-          this.logger.error(`账号 ${logName} 连续 ${times} 轮拉取失败: ${err.message}`);
+          this.logger.error(`[${logName}] 连续 ${times} 轮拉取失败：${err.message}`);
         }
       }
     }
@@ -553,7 +553,7 @@ export class Poller {
       const text = formatTweet(displayTweet, acfg);
 
       if (dryRun) {
-        this.logger.info(`[dry-run][${label}] 将推送 ${key}\n${text}\n`);
+        this.logger.info(`[dry-run][${logName}] 将推送 ${key}\n${text}\n`);
         this.pushRecent(displayTweet);
         sent += 1;
         continue;
@@ -605,7 +605,7 @@ export class Poller {
             badgePath: badgeAllowed && shownVerified ? acfg.forward.verifiedBadgePath || null : null,
           });
         } catch (err) {
-          this.logger.warn(`[${logName}] 准备头像/徽章失败: ${err.message}`);
+          this.logger.warn(`[${logName}] 准备头像/徽章失败：${err.message}`);
         }
       }
 
@@ -628,7 +628,7 @@ export class Poller {
             },
           );
         } catch (err) {
-          this.logger.warn(`[${logName}] 准备引用推文失败: ${err.message}`);
+          this.logger.warn(`[${logName}] 准备引用推文失败：${err.message}`);
         }
       }
 
@@ -717,13 +717,14 @@ export class Poller {
           if (result.text) {
             anySuccess = true;
             sent += 1;
-            this.logger.info(
-              `[${logName}] 已推送 ${key} → 群 ${group.openid}` +
-                `${result.images ? ` (+${result.images} 图)` : ''}`,
-            );
+            const mediaNotes = [];
+            if (result.images) mediaNotes.push(`+${result.images} 图`);
+            if (result.videos) mediaNotes.push(`+${result.videos} 视频`);
+            const suffix = mediaNotes.length ? `（${mediaNotes.join('，')}）` : '';
+            this.logger.info(`[${logName}] 已推送 ${key} → ${targetLabel(group.openid)}${suffix}`);
           }
           for (const err of result.errors) {
-            this.logger.warn(`群 ${group.openid} 部分失败: ${err}`);
+            this.logger.warn(`${targetLabel(group.openid)} 部分失败：${err}`);
           }
         } catch (err) {
           failed += 1;
@@ -731,7 +732,7 @@ export class Poller {
           if (err.code === 40034105) {
             this.warnPermissionOnce();
           } else {
-            this.logger.error(`推送 ${key} → 群 ${group.openid} 失败: ${err.message}`);
+            this.logger.error(`[${logName}] 推送 ${key} → ${targetLabel(group.openid)} 失败：${err.message}`);
           }
         }
       }
@@ -803,7 +804,7 @@ export class Poller {
         const result = await this.sendTweetToGroup(account, latest.tweet, groupOpenid);
         delivered = Boolean(result?.text);
       } catch (err) {
-        this.logger.warn(`最新推文推送失败: ${err.message}`);
+        this.logger.warn(`[${account.handle || account.key}] 最新推文推送失败：${err.message}`);
       }
     }
 
@@ -857,7 +858,7 @@ export class Poller {
           badgePath: badgeAllowed && shownVerified ? acfg.forward.verifiedBadgePath || null : null,
         });
       } catch (err) {
-        this.logger.warn(`准备头像/徽章失败: ${err.message}`);
+        this.logger.warn(`[${account.handle || account.key}] 准备头像/徽章失败：${err.message}`);
       }
     }
 
@@ -986,7 +987,7 @@ export class Poller {
         logger: this.logger,
       });
     } catch (err) {
-      this.logger.warn(`推广判定失败（按非推广继续）: ${err.message}`);
+      this.logger.warn(`推广判定失败（按非推广继续）：${err.message}`);
       return { promo: false, error: err.message };
     }
   }
@@ -1001,7 +1002,7 @@ export class Poller {
           if (this.store.markSeen(this.seenKey(acc, key))) marked += 1;
         }
       } catch (err) {
-        this.logger.warn(`同步 ${acc.key || acc.handle} 已读失败: ${err.message}`);
+        this.logger.warn(`[${acc.handle || acc.key}] 同步已读失败：${err.message}`);
       }
     }
     if (marked) await this.store.save();
@@ -1031,7 +1032,7 @@ export class Poller {
             `推送 ${summary.sent} 条，失败 ${summary.failed} 条，剩余 ${summary.remaining} 条`,
         );
       } catch (err) {
-        this.logger.error(`本轮轮询失败: ${err.message}`);
+        this.logger.error(`本轮轮询失败：${err.message}`);
       }
       const elapsed = Date.now() - startedAt;
       const jitter = jitterMs ? Math.floor(Math.random() * jitterMs) : 0;
