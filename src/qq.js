@@ -950,6 +950,10 @@ export class QQClient {
               ].slice(0, passiveCap)
             : [];
 
+        const maxVideosRaw = opts.maxVideos ?? this.cfg?.forward?.maxVideos ?? 2;
+        const maxVideosInt = Math.floor(Number(maxVideosRaw));
+        const maxVideos = Number.isFinite(maxVideosInt) && maxVideosInt > 0 ? maxVideosInt : 0;
+
         const buildCard = (extra = {}) =>
           opts.markdownBuilder({
             images,
@@ -959,6 +963,7 @@ export class QQClient {
             name: opts.name,
             repost: opts.repost || null,
             videoCount: opts.videos?.length || 0,
+            maxVideos,
             ...extra,
           });
 
@@ -1073,7 +1078,9 @@ export class QQClient {
           ).catch(() => {});
         };
 
-        for (const video of opts.videos || []) {
+        const allMainVideos = opts.videos || [];
+        const mainVideosToSend = maxVideos > 0 ? allMainVideos.slice(0, maxVideos) : allMainVideos;
+        for (const video of mainVideosToSend) {
           try {
             await sendVideo(video);
           } catch (err) {
@@ -1082,8 +1089,11 @@ export class QQClient {
           }
         }
 
-        // 引用推文 / 被回复原推里的视频（外链 player 卡片）
-        for (const video of opts.quoteVideos || []) {
+        // 引用推文 / 被回复原推里的视频（外链 player 卡片），与主推共享单条上限
+        const allQuoteVideos = opts.quoteVideos || [];
+        const quoteVideoCap =
+          maxVideos > 0 ? Math.max(0, maxVideos - mainVideosToSend.length) : allQuoteVideos.length;
+        for (const video of allQuoteVideos.slice(0, quoteVideoCap)) {
           try {
             await sendVideo(video);
           } catch (err) {

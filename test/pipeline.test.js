@@ -1268,7 +1268,7 @@ test('引用推文里的视频：卡片留提示，视频单独发（和主推�
       ],
     },
   });
-  assert.match(two, /^> 🎬 视频共 2 段，见下条消息$/m);
+  assert.match(two, /^> 🎬 视频共 2 段，见下 2 条消息$/m);
 
   // 外链 player 卡片的视频（只有一个直链）
   const card = formatTweetMarkdown(tweet, cfg, {
@@ -3096,6 +3096,134 @@ test('编辑过的推文：识别 edit_control 并在页脚日期前加「编辑
     const r2 = await poller.tickAccount({ key: 'kurachireo', ...cfg.x });
     assert.equal(r2.sent, 1, '编辑后的新 id 应照常推送');
     assert.ok(cards[1].includes('编辑于'), '编辑后的卡片页脚应带「编辑于」');
+  } finally {
+    server.close();
+  }
+});
+
+test('单条推文视频转发上限（maxVideos）：超限时只发前 N 段并更新卡片提示文案', async () => {
+  const cfg = baseConfig({
+    forward: { style: 'markdown', sendImages: false, maxVideos: 2, timeZone: 'Asia/Shanghai' },
+  });
+
+  // 1. 主推 16 段视频超限：显示「🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息」
+  const mainCard = formatTweetMarkdown(
+    { text: '多段视频测试', link: 'https://x.com/a/status/1', published: new Date('2026-12-14T14:00:00Z') },
+    cfg,
+    { videoCount: 16, maxVideos: 2 },
+  );
+  assert.ok(
+    mainCard.includes('> 🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息'),
+    `实际输出:\n${mainCard}`,
+  );
+
+  // 未超上限（2 段）显示「见下 2 条消息」，1 段保持「见下条消息」
+  const withinCard = formatTweetMarkdown(
+    { text: '两段视频', link: 'https://x.com/a/status/2', published: new Date('2026-12-14T14:00:00Z') },
+    cfg,
+    { videoCount: 2, maxVideos: 2 },
+  );
+  assert.ok(withinCard.includes('> 🎬 视频共 2 段，见下 2 条消息'));
+
+  const singleCard = formatTweetMarkdown(
+    { text: '一段视频', link: 'https://x.com/a/status/2b', published: new Date('2026-12-14T14:00:00Z') },
+    cfg,
+    { videoCount: 1, maxVideos: 2 },
+  );
+  assert.ok(singleCard.includes('> 🎬 视频共 1 段，见下条消息'));
+
+  // 2. 引用推文 16 段视频超限：同样显示「🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息」
+  const quoteCard = formatTweetMarkdown(
+    { text: '引用多段视频', link: 'https://x.com/a/status/3', published: new Date('2026-12-14T14:00:00Z') },
+    cfg,
+    {
+      maxVideos: 2,
+      quote: {
+        name: '被引用者',
+        text: '原推',
+        videos: Array.from({ length: 16 }, (_, i) => ({ url: `https://video.twimg.com/${i}.mp4` })),
+      },
+    },
+  );
+  assert.ok(
+    quoteCard.includes('> 🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息'),
+    `实际输出:\n${quoteCard}`,
+  );
+
+  // 3. QQClient.deliver 实际只发前 maxVideos 段，且卡片拿到正确的 maxVideos
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const deliverCfg = baseConfig({
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', sendImages: false, maxVideoMB: 200, maxVideos: 2 },
+    });
+    const qq = new QQClient(deliverCfg, captureLogger());
+    const sentUrls = [];
+    let builtCard = '';
+    qq.downloadBinary = async (urls) => {
+      sentUrls.push(urls[0]);
+      return { buffer: Buffer.from('mp4'), name: 'v.mp4' };
+    };
+    qq.uploadGroupFileBuffer = async () => 'FILE_VIDEO';
+    qq.sendGroupMarkdown = async (_g, content) => {
+      builtCard = content;
+    };
+    qq.sendGroupMedia = async () => {};
+
+    const videos = Array.from({ length: 16 }, (_, i) => ({
+      url: `https://video.twimg.com/v${i + 1}.mp4`,
+      variants: [{ url: `https://video.twimg.com/v${i + 1}.mp4`, bitrate: 0 }],
+    }));
+    const r = await qq.deliver('GROUP', 'text', [], {
+      style: 'markdown',
+      sendImages: false,
+      maxVideos: 2,
+      videos,
+      markdownBuilder: (ctx) =>
+        formatTweetMarkdown(
+          { text: '16段视频', link: 'https://x.com/a/status/4', published: new Date('2026-12-14T14:00:00Z') },
+          deliverCfg,
+          ctx,
+        ),
+    });
+    assert.equal(r.videos, 2, '最多只应发送 2 段视频');
+    assert.deepEqual(sentUrls, ['https://video.twimg.com/v1.mp4', 'https://video.twimg.com/v2.mp4']);
+    assert.ok(builtCard.includes('> 🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息'));
+
+    // 4. replyContext 与 quote 都有视频时，videosOfBlocks 顺序与卡片扣减顺序一致（replyContext 优先）
+    const poller = new Poller({ cfg: deliverCfg, qq, store: null, logger: captureLogger(), request });
+    const replyBlock = {
+      name: '父推作者',
+      videos: [{ url: 'https://video.twimg.com/reply1.mp4' }, { url: 'https://video.twimg.com/reply2.mp4' }],
+    };
+    const quoteBlock = {
+      name: '引用作者',
+      videos: [{ url: 'https://video.twimg.com/quote1.mp4' }],
+    };
+    const orderedBlockVideos = poller.videosOfBlocks(replyBlock, quoteBlock);
+    assert.deepEqual(
+      orderedBlockVideos.map((v) => v.url),
+      [
+        'https://video.twimg.com/reply1.mp4',
+        'https://video.twimg.com/reply2.mp4',
+        'https://video.twimg.com/quote1.mp4',
+      ],
+    );
+    const bothCard = formatTweetMarkdown(
+      { text: '同时回复与引用', link: 'https://x.com/a/status/5', published: new Date('2026-12-14T14:00:00Z') },
+      deliverCfg,
+      { maxVideos: 2, replyContext: replyBlock, quote: quoteBlock },
+    );
+    assert.ok(bothCard.includes('> 🎬 视频共 2 段，见下 2 条消息'));
+    assert.ok(bothCard.includes('> 🎬 视频共 1 段（已达单条视频转发上限，请看原帖）'));
+
+    // 5. 小数配置按整数向下取整，避免卡片出现「仅转发前 1.5 段」
+    const floatCard = formatTweetMarkdown(
+      { text: '小数上限', link: 'https://x.com/a/status/6', published: new Date('2026-12-14T14:00:00Z') },
+      deliverCfg,
+      { videoCount: 3, maxVideos: 1.5 },
+    );
+    assert.ok(floatCard.includes('> 🎬 视频共 3 段，仅转发前 1 段，见下条消息'));
   } finally {
     server.close();
   }

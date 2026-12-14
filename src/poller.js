@@ -669,8 +669,9 @@ export class Poller {
         ? await this.buildReplyContext(displayTweet, acfg)
         : null;
       const mainPhotoTags = await this.mainPhotoTags(acfg, displayTweet, tweet, detail);
-      // 引用推文 / 被回复原推里的视频：自带视频 + 外链 player 卡片，都当普通视频发
-      const quoteVideos = this.videosOfBlocks(quoteBlock, replyContext);
+      // 引用推文 / 被回复原推里的视频：顺序与 formatTweetMarkdown 的 [replyContext, quote] 保持一致，
+      // 避免触发 maxVideos 截断时卡片提示和实际发送的视频对不上
+      const quoteVideos = this.videosOfBlocks(replyContext, quoteBlock);
 
       for (const group of targets) {
         try {
@@ -693,6 +694,7 @@ export class Poller {
               name: repost ? detail?.author : undefined,
               maxImages: acfg.forward.maxImages ?? 6,
               maxVideoMB: acfg.forward.maxVideoMB ?? 30,
+              maxVideos: acfg.forward.maxVideos ?? 2,
               markdownBuilder: (ctx) =>
                 formatTweetMarkdown(displayTweet, acfg, {
                   ...(ctx || {}),
@@ -886,7 +888,8 @@ export class Poller {
       ? await this.buildReplyContext(displayTweet, acfg)
       : null;
     const mainPhotoTags = await this.mainPhotoTags(acfg, displayTweet, tweet, detail);
-    const quoteVideos = this.videosOfBlocks(quoteBlock, replyContext);
+    // 顺序与 formatTweetMarkdown 的 [replyContext, quote] 保持一致
+    const quoteVideos = this.videosOfBlocks(replyContext, quoteBlock);
     const wantTranslate = this.store?.isTranslateOn?.(groupOpenid) === true;
     let translatedText = '';
     let translatedQuoteText = '';
@@ -939,6 +942,7 @@ export class Poller {
       name: repost ? detail?.author : undefined,
       maxImages: acfg.forward.maxImages ?? 6,
       maxVideoMB: acfg.forward.maxVideoMB ?? 30,
+      maxVideos: acfg.forward.maxVideos ?? 2,
       markdownBuilder: (ctx) =>
         formatTweetMarkdown(displayTweet, acfg, {
           ...(ctx || {}),
