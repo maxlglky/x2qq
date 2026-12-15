@@ -354,6 +354,32 @@ export function imageFallbackUrls(url) {
   return ['4096x4096', 'large', 'medium'].map((n) => imageVariantUrl(src, n));
 }
 
+/**
+ * 提取视频的稳定去重键：同一个 X 视频的不同码率档位 / query 参数映射到同一个键，
+ * 避免换清晰度或编辑推文后识别不出是同一个视频。
+ */
+export function videoDedupeKey(video) {
+  const candidates = [
+    video?.url,
+    ...(Array.isArray(video?.variants) ? video.variants.map((v) => v?.url) : []),
+  ].filter(Boolean);
+  for (const raw of candidates) {
+    const str = String(raw).trim();
+    const xMatch = str.match(
+      /video\.twimg\.com\/((?:ext_tw_video|amplify_video)\/\d+|tweet_video\/[^/?#]+)/i,
+    );
+    if (xMatch) return `xvid:${xMatch[1]}`;
+  }
+  const first = candidates[0];
+  if (!first) return '';
+  try {
+    const u = new URL(String(first).trim());
+    return `url:${u.origin}${u.pathname}`;
+  } catch {
+    return `raw:${String(first).trim()}`;
+  }
+}
+
 /** 日志里统一展示目标会话：私聊标「私聊 c2c:xxx」，群聊标「群 xxx」。 */
 export function targetLabel(openid) {
   const id = String(openid || '').trim();

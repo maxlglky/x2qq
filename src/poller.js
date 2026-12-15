@@ -13,7 +13,7 @@ import {
 import { fetchTweetDetail, resolveRepost } from './fx.js';
 import { buildArkCard, formatTweet, formatTweetMarkdown } from './format.js';
 import { classifyPromo, translateConfig, translateWithApi } from './translate.js';
-import { originalImageUrl, sleep, targetLabel, videoFileName } from './util.js';
+import { originalImageUrl, sleep, targetLabel, videoDedupeKey, videoFileName } from './util.js';
 
 /**
  * 轮询多个账号的推文源 → 去重 → 推送给「订阅了该账号」的群。
@@ -671,7 +671,12 @@ export class Poller {
       const mainPhotoTags = await this.mainPhotoTags(acfg, displayTweet, tweet, detail);
       // 引用推文 / 被回复原推里的视频：顺序与 formatTweetMarkdown 的 [replyContext, quote] 保持一致，
       // 避免触发 maxVideos 截断时卡片提示和实际发送的视频对不上
-      const quoteVideos = this.videosOfBlocks(replyContext, quoteBlock);
+      const replyBlockVideos = this.videosOfBlocks(replyContext);
+      const quoteBlockVideos = this.videosOfBlocks(quoteBlock);
+      const quoteVideos = [...replyBlockVideos, ...quoteBlockVideos];
+      const quoteVideoGroups = [replyBlockVideos, quoteBlockVideos];
+      const videoDedupeHours = Math.max(0, Number(acfg.forward.videoDedupeHours ?? 6) || 0);
+      const videoDedupeMs = videoDedupeHours * 3600_000;
 
       for (const group of targets) {
         try {
@@ -686,6 +691,7 @@ export class Poller {
               imageMode: this.effectiveImageMode(acfg),
               quotePhotos,
               quoteVideos,
+              quoteVideoGroups,
               header,
               photos,
               videos,
@@ -695,6 +701,14 @@ export class Poller {
               maxImages: acfg.forward.maxImages ?? 6,
               maxVideoMB: acfg.forward.maxVideoMB ?? 30,
               maxVideos: acfg.forward.maxVideos ?? 2,
+              videoDedupeHours,
+              isVideoSentRecently: (video) =>
+                videoDedupeMs > 0 &&
+                Boolean(this.store?.hasSentVideoRecently?.(group.openid, videoDedupeKey(video), videoDedupeMs)),
+              onVideoSent: (video) => {
+                const vk = videoDedupeKey(video);
+                if (vk) this.store?.markVideoSent?.(group.openid, vk);
+              },
               markdownBuilder: (ctx) =>
                 formatTweetMarkdown(displayTweet, acfg, {
                   ...(ctx || {}),
@@ -720,6 +734,7 @@ export class Poller {
             const mediaNotes = [];
             if (result.images) mediaNotes.push(`+${result.images} 图`);
             if (result.videos) mediaNotes.push(`+${result.videos} 视频`);
+            if (result.videosDeduplicated) mediaNotes.push(`跳过 ${result.videosDeduplicated} 重复视频`);
             const suffix = mediaNotes.length ? `（${mediaNotes.join('，')}）` : '';
             this.logger.info(`[${logName}] 已推送 ${key} → ${targetLabel(group.openid)}${suffix}`);
           }
@@ -890,7 +905,13 @@ export class Poller {
       : null;
     const mainPhotoTags = await this.mainPhotoTags(acfg, displayTweet, tweet, detail);
     // 顺序与 formatTweetMarkdown 的 [replyContext, quote] 保持一致
-    const quoteVideos = this.videosOfBlocks(replyContext, quoteBlock);
+    const replyBlockVideos = this.videosOfBlocks(replyContext);
+    const quoteBlockVideos = this.videosOfBlocks(quoteBlock);
+    const quoteVideos = [...replyBlockVideos, ...quoteBlockVideos];
+    const quoteVideoGroups = [replyBlockVideos, quoteBlockVideos];
+    const videoDedupeHours = Math.max(0, Number(acfg.forward.videoDedupeHours ?? 6) || 0);
+    const videoDedupeMs = videoDedupeHours * 3600_000;
+    let recordedVideo = false;
     const wantTranslate = this.store?.isTranslateOn?.(groupOpenid) === true;
     let translatedText = '';
     let translatedQuoteText = '';
@@ -922,7 +943,7 @@ export class Poller {
       if (!translatedText) translateBy = '';
     }
 
-    return this.qq.deliver(groupOpenid, text, displayTweet.images || [], {
+    const result = await this.qq.deliver(groupOpenid, text, displayTweet.images || [], {
       replyTo: options.replyTo || null,
       sendImages: acfg.forward.sendImages !== false,
       style: acfg.forward.style || 'text',
@@ -930,6 +951,7 @@ export class Poller {
       imageMode: this.effectiveImageMode(acfg),
       quotePhotos,
       quoteVideos,
+      quoteVideoGroups,
       header,
       photos,
       videos: this.nameVideos(
@@ -944,6 +966,14 @@ export class Poller {
       maxImages: acfg.forward.maxImages ?? 6,
       maxVideoMB: acfg.forward.maxVideoMB ?? 30,
       maxVideos: acfg.forward.maxVideos ?? 2,
+      videoDedupeHours,
+      isVideoSentRecently: (video) =>
+        videoDedupeMs > 0 &&
+        Boolean(this.store?.hasSentVideoRecently?.(groupOpenid, videoDedupeKey(video), videoDedupeMs)),
+      onVideoSent: (video) => {
+        const vk = videoDedupeKey(video);
+        if (vk && this.store?.markVideoSent?.(groupOpenid, vk)) recordedVideo = true;
+      },
       markdownBuilder: (ctx) =>
         formatTweetMarkdown(displayTweet, acfg, {
           ...(ctx || {}),
@@ -962,6 +992,8 @@ export class Poller {
         }),
       arkBuilder: (imageUrl) => buildArkCard(tweet, acfg, imageUrl),
     });
+    if (recordedVideo) await this.store?.save?.();
+    return result;
   }
 
   /**

@@ -953,6 +953,49 @@ export class QQClient {
         const maxVideosRaw = opts.maxVideos ?? this.cfg?.forward?.maxVideos ?? 2;
         const maxVideosInt = Math.floor(Number(maxVideosRaw));
         const maxVideos = Number.isFinite(maxVideosInt) && maxVideosInt > 0 ? maxVideosInt : 0;
+        const videoDedupeHoursRaw = opts.videoDedupeHours ?? this.cfg?.forward?.videoDedupeHours ?? 6;
+        const videoDedupeHours =
+          Number.isFinite(Number(videoDedupeHoursRaw)) && Number(videoDedupeHoursRaw) > 0
+            ? Number(videoDedupeHoursRaw)
+            : 0;
+        const isVideoSentRecently =
+          videoDedupeHours > 0 && typeof opts.isVideoSentRecently === 'function'
+            ? opts.isVideoSentRecently
+            : null;
+
+        // 预先算好本条要发哪些视频、哪些因近期已发而跳过，确保卡片文案与实际发送严格一致
+        const allMainVideos = opts.videos || [];
+        const plannedMainVideos = maxVideos > 0 ? allMainVideos.slice(0, maxVideos) : allMainVideos;
+        const mainVideosToSend = [];
+        let mainVideosDeduplicated = 0;
+        for (const video of plannedMainVideos) {
+          if (isVideoSentRecently?.(video)) mainVideosDeduplicated += 1;
+          else mainVideosToSend.push(video);
+        }
+
+        const quoteGroups = Array.isArray(opts.quoteVideoGroups)
+          ? opts.quoteVideoGroups
+          : [opts.quoteVideos || []];
+        let remainingQuoteQuota =
+          maxVideos > 0 ? Math.max(0, maxVideos - mainVideosToSend.length) : Number.POSITIVE_INFINITY;
+        const quoteVideosToSend = [];
+        let quoteVideosDeduplicated = 0;
+        for (const groupList of quoteGroups) {
+          const list = Array.isArray(groupList) ? groupList : [];
+          if (!list.length) continue;
+          const planned = maxVideos > 0 ? list.slice(0, remainingQuoteQuota) : list;
+          let sentInGroup = 0;
+          for (const video of planned) {
+            if (isVideoSentRecently?.(video)) {
+              quoteVideosDeduplicated += 1;
+            } else {
+              quoteVideosToSend.push(video);
+              sentInGroup += 1;
+            }
+          }
+          if (maxVideos > 0) remainingQuoteQuota = Math.max(0, remainingQuoteQuota - sentInGroup);
+        }
+        const totalVideosDeduplicated = mainVideosDeduplicated + quoteVideosDeduplicated;
 
         const buildCard = (extra = {}) =>
           opts.markdownBuilder({
@@ -962,8 +1005,13 @@ export class QQClient {
             quote: opts.quote || null,
             name: opts.name,
             repost: opts.repost || null,
-            videoCount: opts.videos?.length || 0,
+            videoCount: allMainVideos.length,
+            videoPlanned: plannedMainVideos.length,
+            videoSkipped: mainVideosDeduplicated,
+            videoToSend: mainVideosToSend.length,
             maxVideos,
+            videoDedupeHours,
+            isVideoSentRecently,
             ...extra,
           });
 
@@ -992,6 +1040,7 @@ export class QQClient {
         result.text = true;
         result.markdown = true;
         result.images = images.length;
+        if (totalVideosDeduplicated > 0) result.videosDeduplicated = totalVideosDeduplicated;
 
         // 卡片占了 seq = replyTo.seq，后面的图片消息要接着往后排（最多到 5）
         let seq = opts.replyTo ? (opts.replyTo.seq ?? 1) + 1 : 0;
@@ -1064,6 +1113,7 @@ export class QQClient {
           const info = await this.uploadGroupFileBuffer(groupOpenid, local.buffer, fileName, 2);
           await this.sendGroupMedia(groupOpenid, info, '🎬 视频', extra);
           result.videos = (result.videos || 0) + 1;
+          opts.onVideoSent?.(video);
         };
 
         // 视频违规时同样补一句说明，别让卡片里的「视频共 N 段」落空
@@ -1078,8 +1128,6 @@ export class QQClient {
           ).catch(() => {});
         };
 
-        const allMainVideos = opts.videos || [];
-        const mainVideosToSend = maxVideos > 0 ? allMainVideos.slice(0, maxVideos) : allMainVideos;
         for (const video of mainVideosToSend) {
           try {
             await sendVideo(video);
@@ -1090,10 +1138,7 @@ export class QQClient {
         }
 
         // 引用推文 / 被回复原推里的视频（外链 player 卡片），与主推共享单条上限
-        const allQuoteVideos = opts.quoteVideos || [];
-        const quoteVideoCap =
-          maxVideos > 0 ? Math.max(0, maxVideos - mainVideosToSend.length) : allQuoteVideos.length;
-        for (const video of allQuoteVideos.slice(0, quoteVideoCap)) {
+        for (const video of quoteVideosToSend) {
           try {
             await sendVideo(video);
           } catch (err) {

@@ -1,6 +1,8 @@
 import { readJson, writeJsonAtomic } from './util.js';
 
 const MAX_SEEN = 5000;
+const MAX_SENT_VIDEOS_PER_GROUP = 500;
+const SENT_VIDEO_RETENTION_MS = 7 * 24 * 3600_000;
 
 const HEALTH_DEFAULTS = {
   lastPollAt: null,
@@ -16,12 +18,19 @@ const HEALTH_DEFAULTS = {
 
 /** 群名单 + 已推送推文 id + 健康状态 的持久化存储。 */
 export class Store {
-  constructor(file) {
+  constructor(file, { sentVideoRetentionMs } = {}) {
     this.file = file;
     this.groups = [];
     this.seen = [];
     this.seenSet = new Set();
     this.health = { ...HEALTH_DEFAULTS, accounts: {} };
+    // 按会话记录「已转发视频 → 发送时间戳」，用于一定时间内不重复发送同一视频
+    this.sentVideos = {};
+    const retention = Number(sentVideoRetentionMs);
+    this.sentVideoRetentionMs =
+      Number.isFinite(retention) && retention > SENT_VIDEO_RETENTION_MS
+        ? retention
+        : SENT_VIDEO_RETENTION_MS;
   }
 
   async load() {
@@ -37,16 +46,22 @@ export class Store {
             ? data.health.accounts
             : {},
       };
+      this.sentVideos =
+        data.sentVideos && typeof data.sentVideos === 'object' && !Array.isArray(data.sentVideos)
+          ? data.sentVideos
+          : {};
     }
     this.seenSet = new Set(this.seen);
     return this;
   }
 
   async save() {
+    this.pruneSentVideos();
     await writeJsonAtomic(this.file, {
       groups: this.groups,
       seen: this.seen,
       health: this.health,
+      sentVideos: this.sentVideos,
       updatedAt: new Date().toISOString(),
     });
   }
@@ -229,7 +244,50 @@ export class Store {
   removeGroup(openid) {
     const before = this.groups.length;
     this.groups = this.groups.filter((g) => g.openid !== openid);
+    if (openid && this.sentVideos[openid]) delete this.sentVideos[openid];
     return this.groups.length !== before;
+  }
+
+  /** 判断某会话在 windowMs 毫秒内是否已经转发过该视频。 */
+  hasSentVideoRecently(openid, videoKey, windowMs, now = Date.now()) {
+    const win = Number(windowMs);
+    if (!openid || !videoKey || !(win > 0)) return false;
+    if (win > this.sentVideoRetentionMs) this.sentVideoRetentionMs = win;
+    const ts = Number(this.sentVideos?.[openid]?.[videoKey] || 0);
+    return ts > 0 && now - ts < win;
+  }
+
+  /** 记录某会话成功转发过该视频（按会话隔离，避免 A 群发过导致 B 群不发）。 */
+  markVideoSent(openid, videoKey, now = Date.now()) {
+    if (!openid || !videoKey) return false;
+    let bucket = this.sentVideos[openid];
+    if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+      bucket = {};
+      this.sentVideos[openid] = bucket;
+    }
+    bucket[videoKey] = now;
+    const entries = Object.entries(bucket);
+    if (entries.length > MAX_SENT_VIDEOS_PER_GROUP) {
+      entries.sort((a, b) => Number(a[1] || 0) - Number(b[1] || 0));
+      for (const [oldKey] of entries.slice(0, entries.length - MAX_SENT_VIDEOS_PER_GROUP)) {
+        delete bucket[oldKey];
+      }
+    }
+    return true;
+  }
+
+  /** 清理超过保留期的视频发送记录，避免 state.json 无限增长。 */
+  pruneSentVideos(maxAgeMs = this.sentVideoRetentionMs, now = Date.now()) {
+    for (const [openid, bucket] of Object.entries(this.sentVideos || {})) {
+      if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) {
+        delete this.sentVideos[openid];
+        continue;
+      }
+      for (const [key, ts] of Object.entries(bucket)) {
+        if (!Number(ts) || now - Number(ts) > maxAgeMs) delete bucket[key];
+      }
+      if (!Object.keys(bucket).length) delete this.sentVideos[openid];
+    }
   }
 
   hasSeen(key) {

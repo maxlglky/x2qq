@@ -78,6 +78,8 @@ const DEFAULTS = {
     maxVideoMB: 30,
     // 单条推文最多转发的视频段数（含引用/回复里的视频）；0 = 不限制
     maxVideos: 2,
+    // 同一会话内，同一个视频在这个小时数内已转发过就不再重复发送；0 = 关闭去重
+    videoDedupeHours: 6,
     // 正文里超过这么多字符的链接，改成「域名/…」的 Markdown 跳转链接；0 = 不处理
     longUrlChars: 25,
     perMinute: 15,
@@ -139,7 +141,10 @@ async function buildContext() {
       return join(ROOT, 'logs', `run-${day}.log`);
     },
   });
-  const store = new Store(cfg.statePath);
+  const dedupeHours = Number(cfg.forward?.videoDedupeHours ?? 6);
+  const store = new Store(cfg.statePath, {
+    sentVideoRetentionMs: Number.isFinite(dedupeHours) && dedupeHours > 0 ? dedupeHours * 3600_000 : 0,
+  });
   await store.load();
 
   // 账号表：没配 accounts 时用 x 作为唯一账号

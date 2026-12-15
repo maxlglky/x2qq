@@ -42,6 +42,7 @@ import {
   readJson,
   targetLabel,
   truncate,
+  videoDedupeKey,
   videoFileName,
   writeJsonAtomic,
 } from '../src/util.js';
@@ -3234,4 +3235,130 @@ test('targetLabel 区分私聊与群聊会话标签', () => {
   assert.equal(targetLabel('c2c:ABC123'), '私聊 c2c:ABC123');
   assert.equal(targetLabel('GROUP_OPENID_1'), '群 GROUP_OPENID_1');
   assert.equal(targetLabel(''), '未知会话');
+});
+
+test('视频近期去重（videoDedupeHours）：窗口内不再重发并更新卡片提示文案', async () => {
+  // 1. videoDedupeKey：同一 X 视频不同码率/分辨率/query 应归一化为同一个键
+  const vHigh = {
+    url: 'https://video.twimg.com/ext_tw_video/1850123456789012345/pu/vid/avc1/1080x1920/a.mp4?tag=16',
+  };
+  const vLow = {
+    url: 'https://video.twimg.com/ext_tw_video/1850123456789012345/pu/vid/avc1/320x568/b.mp4?tag=12',
+  };
+  assert.equal(videoDedupeKey(vHigh), videoDedupeKey(vLow));
+  assert.equal(videoDedupeKey(vHigh), 'xvid:ext_tw_video/1850123456789012345');
+
+  // 2. Store 持久化、按会话隔离、窗口过期
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-vdedupe-'));
+  const stateFile = join(dir, 'state.json');
+  const store = new Store(stateFile);
+  await store.load();
+  const baseNow = Date.now();
+  const sixHoursMs = 6 * 3600_000;
+  store.markVideoSent('GROUP_A', 'xvid:ext_tw_video/111', baseNow);
+  assert.equal(store.hasSentVideoRecently('GROUP_A', 'xvid:ext_tw_video/111', sixHoursMs, baseNow + 3600_000), true);
+  assert.equal(store.hasSentVideoRecently('GROUP_B', 'xvid:ext_tw_video/111', sixHoursMs, baseNow + 3600_000), false);
+  assert.equal(store.hasSentVideoRecently('GROUP_A', 'xvid:ext_tw_video/111', sixHoursMs, baseNow + sixHoursMs + 1000), false);
+  await store.save();
+
+  const reloaded = new Store(stateFile);
+  await reloaded.load();
+  assert.equal(reloaded.hasSentVideoRecently('GROUP_A', 'xvid:ext_tw_video/111', sixHoursMs, baseNow + 1000), true);
+
+  // 3. 端到端：同一会话 6 小时内再次遇到含同一 16 段视频的推文不再发视频，文案精确匹配；另一会话照发
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const cfg = baseConfig({
+      qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+      forward: { style: 'markdown', sendImages: false, maxVideoMB: 200, maxVideos: 2, videoDedupeHours: 6 },
+    });
+    const qq = new QQClient(cfg, captureLogger());
+    const sentByGroup = [];
+    const cardsByGroup = [];
+    qq.downloadBinary = async (urls) => ({ buffer: Buffer.from('mp4'), name: urls[0].split('/').pop() || 'v.mp4' });
+    qq.uploadGroupFileBuffer = async () => 'FILE_VIDEO';
+    qq.sendGroupMarkdown = async (g, content) => {
+      cardsByGroup.push({ g, content });
+    };
+    qq.sendGroupMedia = async (g, _info, content) => {
+      if (content === '🎬 视频') sentByGroup.push(g);
+    };
+
+    const videos16 = Array.from({ length: 16 }, (_, i) => ({
+      url: `https://video.twimg.com/ext_tw_video/${900000000000000 + i}/pu/vid/avc1/1080x1920/v.mp4?tag=16`,
+      variants: [
+        {
+          url: `https://video.twimg.com/ext_tw_video/${900000000000000 + i}/pu/vid/avc1/1080x1920/v.mp4?tag=16`,
+          bitrate: 2000000,
+        },
+      ],
+    }));
+
+    const deliverOnce = (groupOpenid, videos, hours = 6) =>
+      qq.deliver(groupOpenid, 'text', [], {
+        style: 'markdown',
+        sendImages: false,
+        maxVideos: 2,
+        videoDedupeHours: hours,
+        videos,
+        isVideoSentRecently: (v) =>
+          hours > 0 && store.hasSentVideoRecently(groupOpenid, videoDedupeKey(v), hours * 3600_000),
+        onVideoSent: (v) => store.markVideoSent(groupOpenid, videoDedupeKey(v)),
+        markdownBuilder: (ctx) =>
+          formatTweetMarkdown(
+            { text: '16段视频推文', link: 'https://x.com/a/status/1', published: new Date('2026-12-15T08:00:00Z') },
+            cfg,
+            ctx,
+          ),
+      });
+
+    // 第一次给 GROUP_A：发前 2 段，卡片提示「仅转发前 2 段，见下 2 条消息」
+    const r1 = await deliverOnce('GROUP_A', videos16);
+    assert.equal(r1.videos, 2);
+    assert.ok(cardsByGroup[0].content.includes('> 🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息'));
+
+    // 第二次给 GROUP_A（6 小时内，就算换成低码率 URL 也能识别是同一个视频）：不发视频，提示「见上方聊天记录」
+    const videos16Low = videos16.map((v) => ({
+      ...v,
+      url: v.url.replace('1080x1920', '320x568'),
+      variants: [{ url: v.url.replace('1080x1920', '320x568'), bitrate: 500000 }],
+    }));
+    const r2 = await deliverOnce('GROUP_A', videos16Low);
+    assert.equal(r2.videos || 0, 0, '6 小时内已发过此视频，不应重复发送');
+    assert.equal(r2.videosDeduplicated, 2);
+    assert.ok(
+      cardsByGroup[1].content.includes(
+        '> 🎬 视频共 16 段，因 6 小时内已转发过此视频而不再重复发送，见上方聊天记录',
+      ),
+      `实际输出:\n${cardsByGroup[1].content}`,
+    );
+
+    // 给 GROUP_B：不同会话互不影响，照常发送前 2 段
+    const r3 = await deliverOnce('GROUP_B', videos16);
+    assert.equal(r3.videos, 2);
+    assert.ok(cardsByGroup[2].content.includes('> 🎬 视频共 16 段，仅转发前 2 段，见下 2 条消息'));
+
+    // 引用推文里的 16 段视频同样支持去重提示
+    const quoteCard = formatTweetMarkdown(
+      { text: '引用16段视频', link: 'https://x.com/a/status/2', published: new Date('2026-12-15T08:00:00Z') },
+      cfg,
+      {
+        maxVideos: 2,
+        videoDedupeHours: 6,
+        isVideoSentRecently: (v) =>
+          store.hasSentVideoRecently('GROUP_A', videoDedupeKey(v), 6 * 3600_000),
+        quote: { name: '被引用者', text: '原推', videos: videos16 },
+      },
+    );
+    assert.ok(
+      quoteCard.includes('> 🎬 视频共 16 段，因 6 小时内已转发过此视频而不再重复发送，见上方聊天记录'),
+      `实际输出:\n${quoteCard}`,
+    );
+
+    // 配置 videoDedupeHours = 0 关闭去重：即使 GROUP_A 刚发过也照常再发
+    const r4 = await deliverOnce('GROUP_A', videos16, 0);
+    assert.equal(r4.videos, 2);
+  } finally {
+    server.close();
+  }
 });

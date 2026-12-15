@@ -38,6 +38,7 @@
     "originalImage": false,
     "maxVideoMB": 30,
     "maxVideos": 2,
+    "videoDedupeHours": 6,
     "longUrlChars": 25,
     "perMinute": 15,
     "perDay": 200,

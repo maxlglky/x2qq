@@ -465,15 +465,50 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
   const maxVideosRaw = ctx.maxVideos ?? cfg.forward?.maxVideos ?? 2;
   const maxVideosInt = Math.floor(Number(maxVideosRaw));
   const maxVideos = Number.isFinite(maxVideosInt) && maxVideosInt > 0 ? maxVideosInt : 0;
-  const videoCount = Number(ctx.videoCount) || 0;
-  const videoClipped = maxVideos > 0 && videoCount > maxVideos;
-  if (videoClipped) {
-    lines.push('', `> 🎬 视频共 ${videoCount} 段，仅转发前 ${maxVideos} 段，${seeNextMsg(maxVideos)}`);
-    if (ctx.imageCount > 0 && !imagesBlocked) {
-      lines.push(`> 🖼 图片共 ${ctx.imageCount} 张，见下条消息`);
+  const dedupeHoursRaw = ctx.videoDedupeHours ?? cfg.forward?.videoDedupeHours ?? 6;
+  const videoDedupeHours =
+    Number.isFinite(Number(dedupeHoursRaw)) && Number(dedupeHoursRaw) > 0
+      ? Number(dedupeHoursRaw)
+      : 0;
+  const dedupeWindowText =
+    videoDedupeHours > 0 ? `因 ${videoDedupeHours} 小时内已转发过` : '因近期已转发过';
+  const formatVideoNotice = ({ total, planned, skipped, toSend }) => {
+    if (skipped > 0 && toSend === 0) {
+      return `🎬 视频共 ${total} 段，${dedupeWindowText}此视频而不再重复发送，见上方聊天记录`;
     }
-  } else if (videoCount > 1) {
-    lines.push('', `> 🎬 视频共 ${videoCount} 段，${seeNextMsg(videoCount)}`);
+    if (skipped > 0 && toSend > 0) {
+      if (total > planned) {
+        return `🎬 视频共 ${total} 段，仅转发前 ${planned} 段（其中 ${skipped} 段${dedupeWindowText}跳过），其余 ${toSend} 段${seeNextMsg(toSend)}`;
+      }
+      return `🎬 视频共 ${total} 段，其中 ${skipped} 段${dedupeWindowText}跳过，其余 ${toSend} 段${seeNextMsg(toSend)}`;
+    }
+    if (total > planned) {
+      if (planned > 0) {
+        return `🎬 视频共 ${total} 段，仅转发前 ${planned} 段，${seeNextMsg(planned)}`;
+      }
+      return `🎬 视频共 ${total} 段（已达单条视频转发上限，请看原帖）`;
+    }
+    return `🎬 视频共 ${total} 段，${seeNextMsg(total)}`;
+  };
+
+  const videoCount = Number(ctx.videoCount) || 0;
+  const mainPlanned =
+    ctx.videoPlanned !== undefined
+      ? Math.max(0, Number(ctx.videoPlanned) || 0)
+      : maxVideos > 0
+        ? Math.min(videoCount, maxVideos)
+        : videoCount;
+  const mainSkipped = Math.min(mainPlanned, Math.max(0, Number(ctx.videoSkipped) || 0));
+  const mainToSend =
+    ctx.videoToSend !== undefined
+      ? Math.max(0, Number(ctx.videoToSend) || 0)
+      : Math.max(0, mainPlanned - mainSkipped);
+
+  if (videoCount > 0 && (mainSkipped > 0 || videoCount > mainPlanned || videoCount > 1)) {
+    lines.push(
+      '',
+      `> ${formatVideoNotice({ total: videoCount, planned: mainPlanned, skipped: mainSkipped, toSend: mainToSend })}`,
+    );
     if (ctx.imageCount > 0 && !imagesBlocked) {
       lines.push(`> 🖼 图片共 ${ctx.imageCount} 张，见下条消息`);
     }
@@ -485,8 +520,7 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
       lines.push('', `> ${extras.join('，')}，见下条消息`);
     }
   }
-  const mainVideoSent = maxVideos > 0 ? Math.min(videoCount, maxVideos) : videoCount;
-  let remainingVideos = maxVideos > 0 ? Math.max(0, maxVideos - mainVideoSent) : Number.POSITIVE_INFINITY;
+  let remainingVideos = maxVideos > 0 ? Math.max(0, maxVideos - mainToSend) : Number.POSITIVE_INFINITY;
 
   // 引用推文、被回复的原推都用 > 缩进，和主推区分开
   const blocks = [
@@ -566,21 +600,33 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
     const qCard = String(quote.cardSource || '').trim();
     if (qCard) inner.push(`来自 ${qCard}`);
     // 引用推文里的视频：和主推文一样，卡片里留提示，视频单独一条消息
-    const qVideoCount = (Array.isArray(quote.videos) ? quote.videos.length : 0) + (quote.videoUrl ? 1 : 0);
+    const qVideos = [
+      ...(Array.isArray(quote.videos) ? quote.videos.filter((v) => v?.url) : []),
+      ...(quote.videoUrl ? [{ url: quote.videoUrl }] : []),
+    ];
+    const qVideoCount = qVideos.length;
     if (qVideoCount > 0) {
-      if (maxVideos > 0 && qVideoCount > remainingVideos) {
-        if (remainingVideos > 0) {
-          inner.push(
-            `🎬 视频共 ${qVideoCount} 段，仅转发前 ${remainingVideos} 段，${seeNextMsg(remainingVideos)}`,
-          );
-          remainingVideos = 0;
-        } else {
-          inner.push(`🎬 视频共 ${qVideoCount} 段（已达单条视频转发上限，请看原帖）`);
+      const qPlanned = maxVideos > 0 ? Math.min(qVideoCount, remainingVideos) : qVideoCount;
+      let qSkipped = 0;
+      if (qPlanned > 0) {
+        if (typeof ctx.isVideoSentRecently === 'function') {
+          for (const v of qVideos.slice(0, qPlanned)) {
+            if (ctx.isVideoSentRecently(v)) qSkipped += 1;
+          }
+        } else if (quote.videoSkipped !== undefined) {
+          qSkipped = Math.min(qPlanned, Math.max(0, Number(quote.videoSkipped) || 0));
         }
-      } else {
-        inner.push(`🎬 视频共 ${qVideoCount} 段，${seeNextMsg(qVideoCount)}`);
-        if (maxVideos > 0) remainingVideos = Math.max(0, remainingVideos - qVideoCount);
       }
+      const qToSend = Math.max(0, qPlanned - qSkipped);
+      inner.push(
+        formatVideoNotice({
+          total: qVideoCount,
+          planned: qPlanned,
+          skipped: qSkipped,
+          toSend: qToSend,
+        }),
+      );
+      if (maxVideos > 0) remainingVideos = Math.max(0, remainingVideos - qToSend);
     }
     const qmeta = [];
     if (quote.time) {
