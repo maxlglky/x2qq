@@ -43,6 +43,8 @@ export class Poller {
     this.photoTagCache = new Map();
     // 推文详情缓存：一轮里翻译、引用块、回复块会反复用到同一条推文
     this.detailCache = new Map();
+    // Agent CLI 短时熔断：超时或不可用后一段时间内直接走降级，避免反复卡死多段翻译
+    this.cliCooldownUntil = 0;
   }
 
   /** 带缓存的 fetchTweetDetail（10 分钟内复用，避免重复请求 fxtwitter）。 */
@@ -265,18 +267,28 @@ export class Poller {
 
     if (conf.provider === 'cli') {
       const cliBy = conf.cli.displayName || conf.cli.model || conf.cli.command || 'Agent CLI';
-      try {
-        const out = await translateWithCli(source, conf.cli, {
-          runCli: this.runCli,
-          netProxy,
-          logger: this.logger,
-        });
-        if (out) return { text: out, by: cliBy };
-      } catch (err) {
-        if (hasApiConfig(conf.api)) {
-          this.logger.warn(`Agent CLI 翻译失败，降级到大模型 API：${err.message}`);
-        } else {
-          this.logger.warn(`Agent CLI 翻译失败，未配置大模型 API，降级到 X 自动翻译：${err.message}`);
+      const now = Date.now();
+      if (now < this.cliCooldownUntil) {
+        const leftSec = Math.ceil((this.cliCooldownUntil - now) / 1000);
+        this.logger.debug?.(`Agent CLI 冷却中（剩余 ${leftSec}s），跳过并直接降级`);
+      } else {
+        try {
+          const out = await translateWithCli(source, conf.cli, {
+            runCli: this.runCli,
+            netProxy,
+            logger: this.logger,
+          });
+          if (out) {
+            this.cliCooldownUntil = 0;
+            return { text: out, by: cliBy };
+          }
+        } catch (err) {
+          if (conf.cli.cooldownMs > 0) this.cliCooldownUntil = Date.now() + conf.cli.cooldownMs;
+          if (hasApiConfig(conf.api)) {
+            this.logger.warn(`Agent CLI 翻译失败，降级到大模型 API：${err.message}`);
+          } else {
+            this.logger.warn(`Agent CLI 翻译失败，未配置大模型 API，降级到 X 自动翻译：${err.message}`);
+          }
         }
       }
       if (hasApiConfig(conf.api)) {
@@ -719,9 +731,13 @@ export class Poller {
 
       for (const group of targets) {
         try {
+          const groupText =
+            group.translate && translatedText
+              ? formatTweet({ ...displayTweet, text: translatedText }, acfg)
+              : text;
           const result = await this.qq.deliver(
             group.openid,
-            text,
+            groupText,
             displayTweet.images || [],
             {
               sendImages: acfg.forward.sendImages !== false,
@@ -982,7 +998,11 @@ export class Poller {
       if (!translatedText) translateBy = '';
     }
 
-    const result = await this.qq.deliver(groupOpenid, text, displayTweet.images || [], {
+    const fallbackText =
+      wantTranslate && translatedText
+        ? formatTweet({ ...displayTweet, text: translatedText }, acfg)
+        : text;
+    const result = await this.qq.deliver(groupOpenid, fallbackText, displayTweet.images || [], {
       replyTo: options.replyTo || null,
       sendImages: acfg.forward.sendImages !== false,
       style: acfg.forward.style || 'text',
@@ -1056,18 +1076,28 @@ export class Poller {
     const netProxy = acfg?.net?.proxy || this.cfg?.net?.proxy || '';
 
     if (conf.provider === 'cli') {
-      try {
-        return await classifyPromoWithCli(source, conf.cli, {
-          runCli: this.runCli,
-          netProxy,
-          logger: this.logger,
-        });
-      } catch (err) {
-        if (!hasApiConfig(conf.api)) {
-          this.logger.warn(`Agent CLI 推广判定失败（按非推广继续）：${err.message}`);
-          return { promo: false, error: err.message };
+      const now = Date.now();
+      if (now < this.cliCooldownUntil) {
+        const leftSec = Math.ceil((this.cliCooldownUntil - now) / 1000);
+        this.logger.debug?.(`Agent CLI 冷却中（剩余 ${leftSec}s），推广判定直接降级`);
+        if (!hasApiConfig(conf.api)) return { promo: false, skipped: true };
+      } else {
+        try {
+          const res = await classifyPromoWithCli(source, conf.cli, {
+            runCli: this.runCli,
+            netProxy,
+            logger: this.logger,
+          });
+          this.cliCooldownUntil = 0;
+          return res;
+        } catch (err) {
+          if (conf.cli.cooldownMs > 0) this.cliCooldownUntil = Date.now() + conf.cli.cooldownMs;
+          if (!hasApiConfig(conf.api)) {
+            this.logger.warn(`Agent CLI 推广判定失败（按非推广继续）：${err.message}`);
+            return { promo: false, error: err.message };
+          }
+          this.logger.warn(`Agent CLI 推广判定失败，降级到大模型 API：${err.message}`);
         }
-        this.logger.warn(`Agent CLI 推广判定失败，降级到大模型 API：${err.message}`);
       }
     }
 

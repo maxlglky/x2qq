@@ -3495,8 +3495,9 @@ test('翻译与推广判定三级降级：Agent CLI → 大模型 API → X 自�
     assert.equal(xCalls, 0);
   }
 
-  // 2. CLI 不可用 → 自动降级为大模型 API
+  // 2. CLI 不可用 → 自动降级为大模型 API，并进入冷却避免重复卡顿
   {
+    let cliCalls = 0;
     let xCalls = 0;
     const poller = new Poller({
       cfg: mkCfg({ withApi: true }),
@@ -3510,6 +3511,7 @@ test('翻译与推广判定三级降级：Agent CLI → 大模型 API → X 自�
         return { status: 200, data: { choices: [{ message: { content: reply } }] } };
       },
       runCli: async () => {
+        cliCalls += 1;
         throw new Error('找不到 Agent CLI 命令「agy」');
       },
     });
@@ -3520,8 +3522,12 @@ test('翻译与推广判定三级降级：Agent CLI → 大模型 API → X 自�
 
     const tr = await poller.translateBody(poller.cfg, '元のテキスト', '101');
     assert.deepEqual(tr, { text: '来自 API 的降级译文', by: '大肥鱼' });
+    // 紧接着的推广判定与二次翻译应在冷却期内直接走 API，不再重复调 CLI
     const pr = await poller.checkPromo(poller.cfg, '限时优惠码');
     assert.equal(pr.promo, true);
+    const tr2 = await poller.translateBody(poller.cfg, '次のテキスト', '101b');
+    assert.deepEqual(tr2, { text: '来自 API 的降级译文', by: '大肥鱼' });
+    assert.equal(cliCalls, 1, 'CLI 失败进入冷却后不应在冷却期内重复调用');
     assert.equal(xCalls, 0);
   }
 
@@ -3569,5 +3575,119 @@ test('翻译与推广判定三级降级：Agent CLI → 大模型 API → X 自�
     assert.deepEqual(tr, { text: '直落 X 译文', by: 'X' });
     assert.equal(apiCalls, 0);
     assert.equal(hasApiConfig(translateConfig(poller.cfg).api), false);
+  }
+});
+
+test('Agent CLI 交互登录立即中止；Markdown 降级纯文本保留译文且图片沿用被动回复序号', async () => {
+  // 1. 子进程输出交互式登录提示时应立刻中止，不等满超时
+  const t0 = Date.now();
+  await assert.rejects(
+    execAgentCli('hello', {
+      preset: 'custom',
+      command: process.execPath,
+      args: ['-e', 'console.error("Please sign in to continue"); setTimeout(() => {}, 10000);'],
+      outputFormat: 'text',
+      timeoutMs: 10000,
+    }),
+    /需要登录|交互式 OAuth/,
+  );
+  assert.ok(Date.now() - t0 < 5000, '检测到交互式登录提示应快速中止');
+
+  // JSON 译文里本身包含 "Please sign in" 不应被误杀；cooldownMs 为空串/null 时保持默认 180000
+  const safeJsonOut = await execAgentCli('hello', {
+    preset: 'custom',
+    command: process.execPath,
+    args: ['-e', 'console.log(JSON.stringify({status:"SUCCESS",response:"Please sign in to vote!"}))'],
+    outputFormat: 'json',
+    timeoutMs: 10000,
+  });
+  assert.equal(safeJsonOut, 'Please sign in to vote!');
+  assert.equal(translateConfig({ translate: { cli: { cooldownMs: '' } } }).cli.cooldownMs, 180000);
+  assert.equal(translateConfig({ translate: { cli: { cooldownMs: null } } }).cli.cooldownMs, 180000);
+  assert.equal(translateConfig({ translate: { cli: { cooldownMs: 0 } } }).cli.cooldownMs, 0);
+
+  // 2. Markdown 卡片发送失败降级纯文本时：开启翻译应发译文，且兜底发图携带 msg_id / msg_seq
+  const { server, port } = await startMockQq(() => {});
+  try {
+    const cfg = {
+      ...baseConfig({
+        qq: { apiBase: `http://127.0.0.1:${port}`, tokenBase: `http://127.0.0.1:${port}` },
+        forward: { style: 'markdown', sendImages: true, maxImages: 4 },
+      }),
+      translate: {
+        provider: 'api',
+        api: {
+          displayName: 'AI',
+          model: 'm',
+          baseUrl: 'https://api.example.com',
+          apiKey: 'sk-test',
+          timeoutMs: 5000,
+        },
+      },
+    };
+    const store = new Store(join(await mkdtemp(join(tmpdir(), 'x2qq-fb-')), 'state.json'));
+    await store.load();
+    store.addGroup('GROUP_1', { enabled: true });
+    store.setTranslate('GROUP_1', true);
+
+    const qq = new QQClient(cfg, captureLogger());
+    const sentTexts = [];
+    const sentMediaExtras = [];
+    qq.prepareHeader = async () => ({ avatar: null, badge: null });
+    qq.prepareInlineImages = async () => [];
+    qq.sendGroupMarkdown = async () => {
+      throw new Error('请求超时');
+    };
+    qq.sendGroupText = async (_g, content, extra) => {
+      sentTexts.push({ content, extra });
+    };
+    qq.downloadImage = async () => ({ buffer: Buffer.from('img'), name: 'a.jpg' });
+    qq.uploadGroupImageBuffer = async () => 'FILE_IMG';
+    qq.sendGroupMedia = async (_g, _fi, _c, extra) => {
+      sentMediaExtras.push(extra);
+    };
+
+    const poller = new Poller({
+      cfg,
+      qq,
+      store,
+      logger: captureLogger(),
+      request: async () => ({
+        status: 200,
+        data: { choices: [{ message: { content: '这是翻译后的中文正文' } }] },
+      }),
+    });
+    poller.tweetDetail = async () => null;
+    poller.fetchTweetExtras = async () => ({
+      photoTags: [],
+      card: null,
+      article: null,
+      verified: null,
+      hashtags: [],
+      isEdited: false,
+    });
+
+    await poller.sendTweetToGroup(
+      { key: 'reo', handle: 'kurachireo', displayName: '倉知玲鳳', ...cfg.x },
+      {
+        id: 'x:999',
+        text: '元の日本語テキスト',
+        link: 'https://x.com/kurachireo/status/999',
+        published: new Date('2026-12-19T08:00:00Z'),
+        images: ['https://pbs.twimg.com/media/a.jpg'],
+        isReply: false,
+        isRetweet: false,
+      },
+      'GROUP_1',
+      { replyTo: { msgId: 'MSG_1', seq: 1 } },
+    );
+
+    assert.equal(sentTexts.length, 1);
+    assert.ok(sentTexts[0].content.includes('这是翻译后的中文正文'), '纯文本降级应使用中文译文');
+    assert.deepEqual(sentTexts[0].extra, { msg_id: 'MSG_1', msg_seq: 1 });
+    assert.equal(sentMediaExtras.length, 1);
+    assert.deepEqual(sentMediaExtras[0], { msg_id: 'MSG_1', msg_seq: 2 }, '兜底发图应继承被动回复序号');
+  } finally {
+    server.close();
   }
 });

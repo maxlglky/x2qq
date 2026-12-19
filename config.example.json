@@ -60,7 +60,8 @@
       "effort": "",
       "args": [],
       "outputFormat": "json",
-      "timeoutMs": 60000,
+      "timeoutMs": 35000,
+      "cooldownMs": 180000,
       "useProxy": true,
       "proxy": ""
     },

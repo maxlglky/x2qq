@@ -313,7 +313,8 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `translate.cli.effort` | — | 思考/推理强度（`low` / `medium` / `high` / `xhigh` / `max`，供 `agy` / `claude` 的 `--effort` 使用） |
 | `translate.cli.args` | `[]` | 额外附加参数；`preset: "custom"` 时可用 `{{prompt}}` 占位（未写占位符则通过 stdin 传入） |
 | `translate.cli.outputFormat` | `json`（`agy`/`claude`）或 `text` | 输出解析格式：`json` 提取 `response` / `result` 字段，`text` 直接读 stdout |
-| `translate.cli.timeoutMs` | `60000` | 单次 CLI 调用超时（毫秒） |
+| `translate.cli.timeoutMs` | `35000` | 单次 CLI 调用超时（毫秒）；检测到交互式登录提示会立即中止降级 |
+| `translate.cli.cooldownMs` | `180000` | CLI 失败或超时后的熔断冷却时长（毫秒，默认 3 分钟），冷却内直接降级避免连环卡顿；`0` = 不冷却 |
 | `translate.cli.useProxy` | `true` | 是否自动把 `net.proxy` 注入子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` |
 | `translate.cli.proxy` | — | 单独为 CLI 指定代理（留空则按 `useProxy` 决定是否继承 `net.proxy`） |
 | `translate.api.displayName` | — | API 模型显示名，翻译后会标成 `由<显示名>翻译`（留空则回退 `model`） |
@@ -336,7 +337,8 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
     "effort": "medium",                   // low / medium / high / xhigh / max（留空不传）
     "args": [],                           // 额外参数；custom 预设支持 {{prompt}} 占位
     "outputFormat": "json",               // json / text
-    "timeoutMs": 60000,
+    "timeoutMs": 35000,
+    "cooldownMs": 180000,                 // 失败后冷却 3 分钟直接走降级，避免连环超时
     "useProxy": true,                     // 自动继承 net.proxy 到子进程环境变量
     "proxy": ""                           // 留空则按 useProxy 决定
   },
@@ -844,7 +846,7 @@ fxtwitter 给的链接本身就带 `name=orig`，但走 GraphQL 兜底时拿到�
 | 视频没发或变糊 | 看日志里的 `视频选档：1280x720 @2176kbps ≈ 7.8MB（上限 30MB）`。想换更高画质就调大 `maxVideoMB`，但超过 30MB 会变成文件；若卡片提示「因 N 小时内已转发过此视频而不再重复发送」，则是命中了 `forward.videoDedupeHours` 去重（设 `0` 可关闭）；超出 `forward.maxVideos` 的段数也不会转发 |
 | 卡片里没有引用块 | 引用推文获取失败（X 限流或推文已删），日志会有 `准备引用推文失败` |
 | 配了 Agent CLI / 大模型翻译，卡片却降级了 | 看日志里的 `Agent CLI 翻译失败，降级到大模型 API：…` 或 `大模型翻译失败，回退到 X 自动翻译：…`。CLI 常见问题是未登录（先在终端启动一次 `agy` 登录）、命令不在 PATH 或代理未通；API 则检查 `baseUrl` / `model` / `apiKey` |
-| 翻译很慢或超时 | CLI 调大 `translate.cli.timeoutMs`（默认 60s），API 调大 `translate.api.timeoutMs`（默认 30s）。超时会自动走降级，不会卡住推送 |
+| 翻译很慢或超时 | CLI 调大 `translate.cli.timeoutMs`（默认 35s；失败后默认冷却 3 分钟 `cooldownMs` 直接走降级），API 调大 `translate.api.timeoutMs`（默认 30s）。超时会自动走降级，不会卡住推送 |
 | 重复推送 | 转推的转帖 id 与原推 id 已双向标记；若第二条卡片页脚带有「编辑于」，说明是蓝标作者编辑了原推生成新版本（并非发重）；若仍异常重复，检查 `state.json` 是否被外部改写 |
 | `/订阅` 没反应 | 看日志有没有 `收到指令`；没有则是网关事件没进来（intents / 机器人能力） |
 | 私聊发指令没反应 | 机器人后台没开「单聊」能力；看日志有没有 `C2C_MESSAGE_CREATE` |

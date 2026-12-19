@@ -132,7 +132,7 @@ export class QQClient {
     }
   }
 
-  async api(method, path, body, { allowRetry = true } = {}) {
+  async api(method, path, body, { allowRetry = true, timeoutMs = 20_000 } = {}) {
     const token = await this.token();
     const res = await request(`${this.apiBase}${path}`, {
       method,
@@ -143,7 +143,7 @@ export class QQClient {
         'user-agent': 'x2qq/1.0',
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      timeoutMs: 20_000,
+      timeoutMs,
     });
 
     let data = {};
@@ -159,7 +159,7 @@ export class QQClient {
       res.status === 401 || data?.code === 11244 || /token/i.test(String(data?.message || ''));
     if (expired && allowRetry) {
       await this.token(true);
-      return this.api(method, path, body, { allowRetry: false });
+      return this.api(method, path, body, { allowRetry: false, timeoutMs });
     }
     throw new QQApiError(res.status, data);
   }
@@ -528,14 +528,19 @@ export class QQClient {
     };
   }
 
-  /** 发送群 Markdown 消息（msg_type=2）。 */
+  /** 发送群 Markdown 消息（msg_type=2）；带内嵌素材时平台校验稍慢，给更充裕的超时。 */
   async sendGroupMarkdown(groupOpenid, content, extra = {}) {
-    return this.api('POST', this.targetPath(groupOpenid, 'messages'), {
-      content: ' ',
-      msg_type: 2,
-      markdown: { content },
-      ...extra,
-    });
+    return this.api(
+      'POST',
+      this.targetPath(groupOpenid, 'messages'),
+      {
+        content: ' ',
+        msg_type: 2,
+        markdown: { content },
+        ...extra,
+      },
+      { timeoutMs: 35_000 },
+    );
   }
 
   /**
@@ -1164,16 +1169,22 @@ export class QQClient {
       return result;
     }
 
-    if (opts.sendImages && imageUrls.length) {
-      const limit = Math.min(opts.maxImages ?? 1, imageUrls.length);
-      for (const url of imageUrls.slice(0, limit)) {
+    const fallbackUrls =
+      opts.photos && opts.photos.length ? opts.photos.map((p) => p?.url).filter(Boolean) : imageUrls;
+    if (opts.sendImages && fallbackUrls.length) {
+      let seq = opts.replyTo ? (opts.replyTo.seq ?? 1) + 1 : 0;
+      const limit = Math.min(opts.maxImages ?? 1, fallbackUrls.length);
+      for (const url of fallbackUrls.slice(0, limit)) {
+        const mediaExtra = !seq ? {} : seq > 5 ? null : { msg_id: opts.replyTo.msgId, msg_seq: seq };
+        if (mediaExtra === null) break;
+        if (seq) seq += 1;
         try {
           // 优先：本地下载（可走代理）后分片上传；失败再退回 URL 上传
           const local = await this.downloadImage(url);
           const info = local
             ? await this.uploadGroupImageBuffer(groupOpenid, local.buffer, local.name)
             : await this.uploadGroupImage(groupOpenid, url);
-          await this.sendGroupMedia(groupOpenid, info);
+          await this.sendGroupMedia(groupOpenid, info, ' ', mediaExtra);
           result.images += 1;
         } catch (err) {
           result.errors.push(`图片: ${err.message}`);

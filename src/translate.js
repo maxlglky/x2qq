@@ -49,6 +49,11 @@ export function translateConfig(cfg = {}) {
   const cli = t.cli || {};
   const preset = normalizeCliPreset(cli.preset);
   const provider = t.provider === 'cli' ? 'cli' : t.provider === 'api' ? 'api' : 'x';
+  const rawCooldown = cli.cooldownMs;
+  const parsedCooldown =
+    rawCooldown === '' || rawCooldown === null || rawCooldown === undefined || typeof rawCooldown === 'boolean'
+      ? NaN
+      : Number(rawCooldown);
   return {
     provider,
     cli: {
@@ -59,7 +64,8 @@ export function translateConfig(cfg = {}) {
       effort: String(cli.effort || '').trim(),
       args: Array.isArray(cli.args) ? cli.args.map((a) => String(a)) : [],
       outputFormat: normalizeCliOutputFormat(cli.outputFormat, preset),
-      timeoutMs: Number(cli.timeoutMs) > 0 ? Number(cli.timeoutMs) : 60000,
+      timeoutMs: Number(cli.timeoutMs) > 0 ? Number(cli.timeoutMs) : 35000,
+      cooldownMs: Number.isFinite(parsedCooldown) && parsedCooldown >= 0 ? parsedCooldown : 180000,
       useProxy: cli.useProxy !== false,
       proxy: String(cli.proxy || '').trim(),
     },
@@ -111,7 +117,7 @@ export function buildCliInvocation(prompt, cliCfg = {}) {
   const effort = String(cliCfg.effort || '').trim();
   const extraArgs = Array.isArray(cliCfg.args) ? cliCfg.args.map((a) => String(a)) : [];
   const outputFormat = normalizeCliOutputFormat(cliCfg.outputFormat, preset);
-  const timeoutSec = Math.max(1, Math.ceil((Number(cliCfg.timeoutMs) || 60000) / 1000));
+  const timeoutSec = Math.max(1, Math.ceil((Number(cliCfg.timeoutMs) || 35000) / 1000));
 
   switch (preset) {
     case 'agy': {
@@ -201,13 +207,46 @@ export function extractCliOutput(stdout, outputFormat = 'text') {
   return out;
 }
 
+/** 彻底终止子进程及其衍生子进程树（Windows 下避免残留孤儿进程）。 */
+function terminateProcessTree(child) {
+  if (!child?.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      // 防止 taskkill 不在 PATH 时触发未捕获 error 事件把主进程带崩
+      killer.on('error', () => {
+        try {
+          child.kill();
+        } catch {
+          /* ignore */
+        }
+      });
+      killer.unref();
+    } else {
+      child.kill('SIGKILL');
+    }
+  } catch {
+    try {
+      child.kill();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+const INTERACTIVE_AUTH_RE =
+  /Please sign in|Starting OAuth|Visit this URL|Open the following URL|Waiting for authentication/i;
+
 /**
  * 启动本地 Agent CLI 子进程执行单次非交互请求。
  * 在独立的临时空目录中执行，既避免 CLI 扫描项目源码与密钥，也能减少上下文开销。
  */
 export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) {
   const { command, args, stdin } = buildCliInvocation(prompt, cliCfg);
-  const timeoutMs = Number(cliCfg.timeoutMs) > 0 ? Number(cliCfg.timeoutMs) : 60000;
+  const timeoutMs = Number(cliCfg.timeoutMs) > 0 ? Number(cliCfg.timeoutMs) : 35000;
   const outputFormat = normalizeCliOutputFormat(cliCfg.outputFormat, normalizeCliPreset(cliCfg.preset));
 
   let workdir = join(tmpdir(), 'x2qq-agent-cli');
@@ -253,11 +292,7 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
     });
 
     const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
+      terminateProcessTree(child);
       finish(new Error(`Agent CLI 调用超时（${Math.round(timeoutMs / 1000)}s）`));
     }, timeoutMs);
 
@@ -266,13 +301,38 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
     let outBytes = 0;
     let errBytes = 0;
 
+    let errProbe = '';
+    let outProbe = '';
+    const inspectInteractiveAuth = (chunk, stream) => {
+      if (settled) return;
+      const text = chunk.toString('utf8');
+      if (stream === 'stderr') {
+        errProbe = (errProbe + text).slice(-2048);
+        if (INTERACTIVE_AUTH_RE.test(errProbe)) {
+          terminateProcessTree(child);
+          finish(new Error('Agent CLI 需要登录或触发了交互式 OAuth，已中止并降级'));
+        }
+        return;
+      }
+      // stdout 可能是正常译文（如推文里本身写了 "Please sign in"），
+      // 跳过 JSON 响应对象，避免误杀正常翻译
+      outProbe = (outProbe + text).slice(-2048);
+      if (outputFormat === 'json' && outProbe.trimStart().startsWith('{')) return;
+      if (INTERACTIVE_AUTH_RE.test(outProbe)) {
+        terminateProcessTree(child);
+        finish(new Error('Agent CLI 需要登录或触发了交互式 OAuth，已中止并降级'));
+      }
+    };
+
     child.stdout.on('data', (chunk) => {
       outBytes += chunk.length;
       if (outBytes <= CLI_MAX_OUTPUT_BYTES) outChunks.push(chunk);
+      inspectInteractiveAuth(chunk, 'stdout');
     });
     child.stderr.on('data', (chunk) => {
       errBytes += chunk.length;
       if (errBytes <= CLI_MAX_OUTPUT_BYTES) errChunks.push(chunk);
+      inspectInteractiveAuth(chunk, 'stderr');
     });
 
     child.on('error', (err) => {

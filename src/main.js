@@ -98,7 +98,8 @@ const DEFAULTS = {
       effort: '',
       args: [],
       outputFormat: 'json',
-      timeoutMs: 60000,
+      timeoutMs: 35000,
+      cooldownMs: 180000,
       useProxy: true,
       proxy: '',
     },
@@ -286,6 +287,11 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
       replyTo: { msgId, seq: 1 },
     });
     if (r?.errors?.length) logger.warn(`/最新 部分失败：${r.errors.join('；')}`);
+    if (!r?.text) {
+      await qq
+        .sendGroupReply(openid, `拉取最新推文发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
+        .catch(() => {});
+    }
     logger.info(
       `${targetLabel(openid)} 拉取最新推文：[${latestPick.account.handle || latestPick.account.key}] ${latestPick.tweet.link}`,
     );
@@ -339,12 +345,15 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     // 转推时以「谁转的」为准：卡片抬头、头像、样式都跟着转发的人
     const handle = (reposter || authorHandle).toLowerCase();
     const known = accounts.find((a) => String(a.handle || '').toLowerCase() === handle);
-    // 账号没配过时，借用第一个账号的样式，但名字/头像用推文自己那一位
+    // 账号没配过时，借用第一个账号的样式，但 handle / userId / 名字 / 头像必须用推文自己那一位
+    const resolvedHandle = reposter || detail.screenName || '';
     const account =
       known ||
       {
         ...accounts[0],
         key: handle || accounts[0].key,
+        handle: resolvedHandle,
+        userId: '',
         displayName: (reposter ? detail.repostedBy.name : detail.author) || accounts[0].displayName,
         avatarUrl:
           (reposter ? detail.repostedBy.avatarUrl : detail.authorAvatar) || accounts[0].avatarUrl,
@@ -364,6 +373,8 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
         id: detail.id,
         text: detail.text,
         link: detail.url,
+        author: detail.author || '',
+        verified: detail.authorVerified === true,
         // 转推时不知道「转帖时间」，留空就不会显示「转帖于 …」
         published: !reposter && detail.createdAt ? new Date(detail.createdAt) : undefined,
         images: (detail.photos || []).map((p) => p.url),
@@ -379,6 +390,11 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
       replyTo: { msgId, seq: 1 },
     });
     if (r?.errors?.length) logger.warn(`/转推 部分失败：${r.errors.join('；')}`);
+    if (!r?.text) {
+      await qq
+        .sendGroupReply(openid, `转推发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
+        .catch(() => {});
+    }
     logger.info(`${targetLabel(openid)} 手动转推 ${id}（${account.handle || account.key}）`);
   } catch (err) {
     logger.warn(`手动转推失败：${err.message}`);
