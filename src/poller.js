@@ -12,7 +12,14 @@ import {
 } from './xgraphql.js';
 import { fetchTweetDetail, resolveRepost } from './fx.js';
 import { buildArkCard, formatTweet, formatTweetMarkdown } from './format.js';
-import { classifyPromo, translateConfig, translateWithApi } from './translate.js';
+import {
+  classifyPromo,
+  classifyPromoWithCli,
+  hasApiConfig,
+  translateConfig,
+  translateWithApi,
+  translateWithCli,
+} from './translate.js';
 import { originalImageUrl, sleep, targetLabel, videoDedupeKey, videoFileName } from './util.js';
 
 /**
@@ -22,12 +29,13 @@ import { originalImageUrl, sleep, targetLabel, videoDedupeKey, videoFileName } f
  * 群在 state.json 里用 accounts: ["yuna", ...] 记录订阅关系。
  */
 export class Poller {
-  constructor({ cfg, qq, store, logger, request }) {
+  constructor({ cfg, qq, store, logger, request, runCli }) {
     this.cfg = cfg;
     this.qq = qq;
     this.store = store;
     this.logger = logger;
     this.request = request;
+    this.runCli = runCli;
     this.recent = [];
     this.metaByAccount = new Map();
     this.xStateFile = cfg.statePath ? `${cfg.statePath}.xgraphql.json` : null;
@@ -244,15 +252,46 @@ export class Poller {
   }
 
   /**
-   * 翻译一段正文，按配置选择大模型或 X 自带翻译。
-   * 大模型失败会自动回退到 X 翻译（并记一条 warn）。
+   * 翻译一段正文，按配置依次尝试并自动降级：
+   * - provider = 'cli'：Agent CLI → 不可用降级大模型 API → 不可用降级 X 自动翻译
+   * - provider = 'api'：大模型 API → 不可用降级 X 自动翻译
+   * - provider = 'x'  ：直接使用 X 自动翻译
    * @returns {Promise<{text: string, by: string}>} by = 显示在「由…翻译」里的名字
    */
   async translateBody(acfg, text, tweetId) {
     const conf = translateConfig(acfg);
     const source = String(text || '').trim();
+    const netProxy = acfg?.net?.proxy || this.cfg?.net?.proxy || '';
 
-    if (conf.provider === 'api') {
+    if (conf.provider === 'cli') {
+      const cliBy = conf.cli.displayName || conf.cli.model || conf.cli.command || 'Agent CLI';
+      try {
+        const out = await translateWithCli(source, conf.cli, {
+          runCli: this.runCli,
+          netProxy,
+          logger: this.logger,
+        });
+        if (out) return { text: out, by: cliBy };
+      } catch (err) {
+        if (hasApiConfig(conf.api)) {
+          this.logger.warn(`Agent CLI 翻译失败，降级到大模型 API：${err.message}`);
+        } else {
+          this.logger.warn(`Agent CLI 翻译失败，未配置大模型 API，降级到 X 自动翻译：${err.message}`);
+        }
+      }
+      if (hasApiConfig(conf.api)) {
+        const apiBy = conf.api.displayName || conf.api.model || 'AI';
+        try {
+          const out = await translateWithApi(source, conf.api, {
+            request: this.request,
+            logger: this.logger,
+          });
+          if (out) return { text: out, by: apiBy };
+        } catch (err) {
+          this.logger.warn(`大模型翻译失败，回退到 X 自动翻译：${err.message}`);
+        }
+      }
+    } else if (conf.provider === 'api') {
       const by = conf.api.displayName || conf.api.model || 'AI';
       try {
         const out = await translateWithApi(source, conf.api, {
@@ -1005,14 +1044,33 @@ export class Poller {
   }
 
   /**
-   * 判断一条推文是不是推广内容（复用翻译那套大模型配置）。
-   * 没配大模型、或者判定失败时都按「不是推广」处理，宁可多推也不误吞。
+   * 判断一条推文是不是推广内容（复用翻译的 Agent CLI / 大模型 API 配置）。
+   * provider = 'cli' 时优先走 Agent CLI，失败降级大模型 API；
+   * 均不可用或判定失败时按「不是推广」处理，宁可多推也不误吞。
    */
   async checkPromo(acfg, text) {
     const conf = translateConfig(acfg);
-    if (conf.provider !== 'api') return { promo: false, skipped: true };
+    if (conf.provider !== 'cli' && conf.provider !== 'api') return { promo: false, skipped: true };
     const source = String(text || '').trim();
     if (!source) return { promo: false };
+    const netProxy = acfg?.net?.proxy || this.cfg?.net?.proxy || '';
+
+    if (conf.provider === 'cli') {
+      try {
+        return await classifyPromoWithCli(source, conf.cli, {
+          runCli: this.runCli,
+          netProxy,
+          logger: this.logger,
+        });
+      } catch (err) {
+        if (!hasApiConfig(conf.api)) {
+          this.logger.warn(`Agent CLI 推广判定失败（按非推广继续）：${err.message}`);
+          return { promo: false, error: err.message };
+        }
+        this.logger.warn(`Agent CLI 推广判定失败，降级到大模型 API：${err.message}`);
+      }
+    }
+
     try {
       return await classifyPromo(source, conf.api, {
         request: this.request,

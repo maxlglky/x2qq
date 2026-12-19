@@ -32,7 +32,7 @@
 **工程上的几个特点**：
 
 - **零依赖**：只用 Node.js 内置模块，clone 下来直接跑，不需要 `npm install`
-- **默认零第三方服务**：用自己账号的 cookie 直连 X 拉推、X 自带翻译，不需要 RSS 服务或付费 API；想用大模型翻译再自己填一个 OpenAI 兼容接口
+- **默认零第三方服务**：用自己账号的 cookie 直连 X 拉推、X 自带翻译，不需要 RSS 服务或付费 API；想用大模型或本地 Agent CLI（如 `agy` / `claude` / `codex` / `gemini`）翻译与过滤推广时，按需配置即可
 - **会听指令**：`/订阅`、`/退订`、`/最新`、`/转推 <推文id>`、`/翻译 开`、`/回复 关`、`/转贴 开` 都在聊天里完成
 - **群聊、私聊同一套逻辑**
 
@@ -175,9 +175,9 @@ node src/main.js xprobe
 ```
 
 ```
-cookie: auth_token 已读取 + ct0
-queryId: UserTweets=… UserByScreenName=…
-[xaccount1] 拉到 20 条，最新 3 条：
+cookie：auth_token 已读取 + ct0
+queryId：UserTweets=… UserByScreenName=…
+[example_account] 拉到 20 条，最新 3 条：
   2026-10-28T13:37:00.000Z  https://x.com/…
 ```
 
@@ -266,7 +266,8 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `logLevel` | `info` | `debug` / `info` / `warn` / `error` |
-| `stateFile` | `state.json` | 运行状态：会话、已读、开关、健康数据 |
+| `watchGroups` | `true` | 是否开启 QQ 网关监听（接收群/私聊指令与进出群事件） |
+| `stateFile` | `state.json` | 运行状态：会话、已读、开关、视频去重与健康数据 |
 | `qq.appId` / `qq.appSecret` | — | QQ 机器人凭据 |
 | `qq.apiBase` | `https://api.bot.qq.com` | OpenAPI 地址 |
 | `qq.tokenBase` | `https://bots.qq.com` | 换取 access_token 的地址 |
@@ -304,13 +305,50 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `forward.markdownImage` | — | 老配置项，等价于 `imageMode: "inline"`；新配置直接用 `imageMode`，不需要它 |
 | `forward.perMinute` / `perDay` | `15` / `200` | 每个会话的发送频率限制 |
 | `forward.timeZone` | `Asia/Shanghai` | 卡片时间使用的时区 |
-| `translate.provider` | `x` | 翻译走哪条路：`x` = X 自带翻译；`api` = 大模型（失败自动回退到 `x`） |
-| `translate.api.displayName` | — | 模型显示名，翻译后会标成 `由<显示名>翻译` |
+| `translate.provider` | `x` | 翻译与推广判定走哪条路：`x` = X 自带翻译；`api` = 大模型 API（失败回退 `x`）；`cli` = 本地 Agent CLI（失败先降级 `api`，仍不可用再回退 `x`） |
+| `translate.cli.displayName` | — | Agent CLI 模型显示名，翻译后会标成 `由<显示名>翻译`（留空则依次回退 `model` / `command`） |
+| `translate.cli.preset` | `agy` | CLI 预设：`agy`（Antigravity CLI）/ `claude` / `codex` / `gemini` / `custom` |
+| `translate.cli.command` | 随 `preset` | 可执行命令名或完整路径（如 `agy`、`claude`），直接复用本机已登录账号 |
+| `translate.cli.model` | — | 传给 CLI 的 `--model` 参数（例如 `agy models` 列出的模型 ID） |
+| `translate.cli.effort` | — | 思考/推理强度（`low` / `medium` / `high` / `xhigh` / `max`，供 `agy` / `claude` 的 `--effort` 使用） |
+| `translate.cli.args` | `[]` | 额外附加参数；`preset: "custom"` 时可用 `{{prompt}}` 占位（未写占位符则通过 stdin 传入） |
+| `translate.cli.outputFormat` | `json`（`agy`/`claude`）或 `text` | 输出解析格式：`json` 提取 `response` / `result` 字段，`text` 直接读 stdout |
+| `translate.cli.timeoutMs` | `60000` | 单次 CLI 调用超时（毫秒） |
+| `translate.cli.useProxy` | `true` | 是否自动把 `net.proxy` 注入子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` |
+| `translate.cli.proxy` | — | 单独为 CLI 指定代理（留空则按 `useProxy` 决定是否继承 `net.proxy`） |
+| `translate.api.displayName` | — | API 模型显示名，翻译后会标成 `由<显示名>翻译`（留空则回退 `model`） |
 | `translate.api.model` | — | 模型名（OpenAI 兼容接口的 `model` 字段） |
-| `translate.api.baseUrl` | — | 接口地址，例如 `https://api.deepseek.com`（自动拼 `/chat/completions`） |
+| `translate.api.baseUrl` | — | OpenAI 兼容接口根地址，例如 `https://api.example.com/v1`（自动拼 `/chat/completions`） |
 | `translate.api.apiKey` | — | 接口密钥，`Authorization: Bearer <key>` |
-| `translate.api.timeoutMs` | `30000` | 单次请求超时 |
+| `translate.api.timeoutMs` | `30000` | 单次 API 请求超时（毫秒） |
 | `accounts[]` | — | 账号列表，见下 |
+
+翻译与推广判定示例（以本地 Agent CLI 为主、OpenAI 兼容 API 为二级降级、X 自动翻译为最终兜底）：
+
+```jsonc
+"translate": {
+  "provider": "cli",                      // "cli" | "api" | "x"
+  "cli": {
+    "displayName": "示例模型",             // 卡片页脚显示：由示例模型翻译
+    "preset": "agy",                      // agy / claude / codex / gemini / custom
+    "command": "agy",                     // 可执行文件名或绝对路径
+    "model": "your-model-id",             // 可用 agy models 查看可用模型 ID
+    "effort": "medium",                   // low / medium / high / xhigh / max（留空不传）
+    "args": [],                           // 额外参数；custom 预设支持 {{prompt}} 占位
+    "outputFormat": "json",               // json / text
+    "timeoutMs": 60000,
+    "useProxy": true,                     // 自动继承 net.proxy 到子进程环境变量
+    "proxy": ""                           // 留空则按 useProxy 决定
+  },
+  "api": {
+    "displayName": "备用模型",             // CLI 不可用时自动降级到这里
+    "model": "your-api-model",
+    "baseUrl": "https://api.example.com/v1",
+    "apiKey": "sk-xxxxxxxx",
+    "timeoutMs": 30000
+  }
+}
+```
 
 单个账号的配置：
 
@@ -334,7 +372,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 2. 重启服务（配置只在启动时读一次）；
 3. 在群里 @ 机器人发 `/订阅 <key>`，它会先推一条该账号的最新推文。
 
-> `userId` 留空时第一次拉取会自动查询并写回 `state.xgraphql.json`，不影响使用；
+> `userId` 留空时第一次拉取会自动查询并写回 `state.json.xgraphql.json`，不影响使用；
 > 想指定头像就用 `avatarUrl`，不填则用 X 上的头像。
 
 ---
@@ -356,7 +394,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `/最新 [账号]` | 发一条最新推文：不带参数取本会话已订阅账号里最新的一条；带账号（如 `/最新 xaccount1`）则取该账号最新，**不需要先订阅** |
 | `/转推 <推文id>` | 立刻把指定推文发出来（不看订阅、不看新旧）。id 就是链接里 `status/` 后面那串数字，也可以直接贴整条链接 |
 | `/翻译 开` / `/翻译 关` | 是否翻译正文（正文 / 引用 / 被回复原推一起翻）；具体用 X 还是大模型由配置决定 |
-| `/推广 开` / `/推广 关` | 是否转发推广内容。**关**掉后新推会先让大模型判断「是不是推广」，是就不推（复用 `translate.api` 的模型配置） |
+| `/推广 开` / `/推广 关` | 是否转发推广内容。**关**掉后新推会先让 Agent CLI / 大模型判断「是不是推广」，是就不推（复用 `translate.cli` / `translate.api` 配置） |
 | `/回复 <账号> 开\|关` | 是否转发该账号的「回复」 |
 | `/回复 开\|关` | 一次切换**本会话所有已订阅账号**的「回复」转发 |
 | `/转贴 <账号> 开\|关` | 是否转发该账号的「转贴」 |
@@ -454,7 +492,7 @@ src/
 ├─ gateway.js   WebSocket 网关：群事件 + 私聊事件
 ├─ format.js    Markdown 卡片渲染（转推 / 回复 / 引用 / 人物标记 / 卡片来源 / 视频提示 / 翻译标记 / 长链接折叠）
 ├─ fx.js        FxTwitter 详情：引用、真实图片尺寸、视频多档
-├─ translate.js 翻译：走 X 自带接口，或调 OpenAI 兼容的大模型（失败自动回退）
+├─ translate.js 翻译与推广判定：支持本地 Agent CLI、OpenAI 兼容 API 与三级降级
 ├─ store.js     state.json：会话、已读、开关、健康状态
 ├─ http.js      请求封装（代理、超时、大小上限、瞬断自动重试）
 ├─ commands.js  指令关键词匹配、推文 id 解析
@@ -640,19 +678,19 @@ Markdown 会把这种「纯横线的一行」当分隔线，还会顺手把**上
 （标签在它眼里是 entity，不进翻译）。X 客户端里能翻，走的是另一套没开放的后端。
 默认（`translate.provider: "x"`）时标签保留原文；正文、引用、被回复原推都会翻。
 
-**翻译可以选谁来翻。** `translate.provider` 有两个值：
+**翻译可以选谁来翻。** `translate.provider` 有三个值：
 
 | 值 | 行为 |
 | --- | --- |
 | `x`（默认） | 用 X 自带的翻译接口，页脚标 `由X自动翻译` |
-| `api` | 调 OpenAI 兼容的 `/chat/completions`（DeepSeek、OpenAI、本地 vLLM 都行），页脚标 `由<模型显示名>翻译` |
+| `api` | 调 OpenAI 兼容的 `/chat/completions`（DeepSeek、OpenAI、本地 vLLM 都行），页脚标 `由<模型显示名>翻译`；失败自动回退 `x` |
+| `cli` | 调用本机已登录的 Agent CLI（如 Antigravity 的 `agy`、`claude`、`codex`、`gemini` 或 `custom`），页脚标 `由<显示名>翻译`；失败自动降级到 `api`（若已配齐），仍不可用再回退到 `x` |
 
-`api` 模式下：提示词要求保留 `@提及` / `#标签` / 链接 / emoji 不动，只翻译正文；
-接口报错、超时、返回空都会**自动回退到 X 翻译**（日志里一条 `大模型翻译失败，回退到 X 自动翻译`），
-不会因为模型挂了就不翻译。正文、引用推文、被回复的那条原推走同一条路径
+`cli` / `api` 模式下：提示词要求保留 `@提及` / `#标签` / 链接 / emoji 不动，只翻译正文；`cli` 模式会在独立空临时目录中非交互执行并禁用斜杠命令与工具调用（防止推文内容注入或读取本地配置），同时默认继承 `net.proxy`。
+任何一级报错、超时、未登录、额度耗尽或返回空都会按 **`cli → api → x`** 自动降级，不会因为某个渠道挂了就不翻译。正文、引用推文、被回复的那条原推走同一条路径
 （原推正文要先单独取一次，有 10 分钟缓存，同一轮不会重复请求）。
 
-**推广内容可以过滤。** 会话发 `/推广 关` 后，每条新推在推送前会先让大模型判断
+**推广内容可以过滤。** 会话发 `/推广 关` 后，每条新推在推送前会先让 Agent CLI / 大模型判断
 「是不是推广」，是的话就不推给这个会话：
 
 | 情况 | 行为 |
@@ -660,9 +698,10 @@ Markdown 会把这种「纯横线的一行」当分隔线，还会顺手把**上
 | 默认（`/推广 开`） | 照常推，不做判定 |
 | `/推广 关` | 推之前先判定；判定为推广就不推给这个会话，其它没关的会话照推 |
 | 没人开过滤 | **完全不调模型**（这条推文在别的会话不需要判定，就不花钱） |
-| 没配大模型 / 判定失败 | 按「不是推广」处理（fail-open），日志一条 `推广判定失败（按非推广继续）` |
+| `provider = cli` 失败 | 自动降级到 `translate.api`（若已配齐）；仍不可用则按非推广继续 |
+| 没配模型 / 判定失败 | 按「不是推广」处理（fail-open），日志一条 `推广判定失败（按非推广继续）` |
 
-判定复用 `translate.api` 那套配置（同一个模型、同一个 key），提示词只让它回答 `PROMO` / `OK`：
+判定复用 `translate.cli` / `translate.api` 那套配置，提示词只让它回答 `PROMO` / `OK`：
 带货、优惠码、抽奖引流、商业合作算推广；出演/活动/发售情报、日常分享不算。
 **判定只看这条推文自己的正文**——引用的那条、被回复的那条原推都不参与，避免引用里是广告就误伤整条。
 只作用于自动推送，`/转推`、`/最新` 这类手动指令不受影响。
@@ -804,8 +843,8 @@ fxtwitter 给的链接本身就带 `name=orig`，但走 GraphQL 兜底时拿到�
 | 老消息里的图突然不见了 | 素材被回收了，平台限制，无法恢复 |
 | 视频没发或变糊 | 看日志里的 `视频选档：1280x720 @2176kbps ≈ 7.8MB（上限 30MB）`。想换更高画质就调大 `maxVideoMB`，但超过 30MB 会变成文件；若卡片提示「因 N 小时内已转发过此视频而不再重复发送」，则是命中了 `forward.videoDedupeHours` 去重（设 `0` 可关闭）；超出 `forward.maxVideos` 的段数也不会转发 |
 | 卡片里没有引用块 | 引用推文获取失败（X 限流或推文已删），日志会有 `准备引用推文失败` |
-| 配了大模型翻译，卡片却标「由X自动翻译」 | 说明这次大模型调用失败了（日志 `大模型翻译失败，回退到 X 自动翻译：…`）。检查 `baseUrl` / `model` / `apiKey` 和网络 |
-| 大模型翻译很慢 | 调大 `translate.api.timeoutMs`（默认 30s）。超时只会回退 X 翻译，不会卡住推送 |
+| 配了 Agent CLI / 大模型翻译，卡片却降级了 | 看日志里的 `Agent CLI 翻译失败，降级到大模型 API：…` 或 `大模型翻译失败，回退到 X 自动翻译：…`。CLI 常见问题是未登录（先在终端启动一次 `agy` 登录）、命令不在 PATH 或代理未通；API 则检查 `baseUrl` / `model` / `apiKey` |
+| 翻译很慢或超时 | CLI 调大 `translate.cli.timeoutMs`（默认 60s），API 调大 `translate.api.timeoutMs`（默认 30s）。超时会自动走降级，不会卡住推送 |
 | 重复推送 | 转推的转帖 id 与原推 id 已双向标记；若第二条卡片页脚带有「编辑于」，说明是蓝标作者编辑了原推生成新版本（并非发重）；若仍异常重复，检查 `state.json` 是否被外部改写 |
 | `/订阅` 没反应 | 看日志有没有 `收到指令`；没有则是网关事件没进来（intents / 机器人能力） |
 | 私聊发指令没反应 | 机器人后台没开「单聊」能力；看日志有没有 `C2C_MESSAGE_CREATE` |

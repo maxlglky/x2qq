@@ -22,12 +22,14 @@
     "style": "markdown",
     "compact": true,
     "includeLink": true,
+    "quote": true,
+    "verifiedBadge": true,
     "maxChars": 1200,
     "maxMarkdownChars": 4000,
     "maxPerRun": 5,
     "maxPushAgeHours": 6,
-    "maxImages": 6,
     "sendImages": true,
+    "maxImages": 6,
     "imageMode": "auto",
     "mediaInlineUntil": 92,
     "headerCacheHours": 12,
@@ -50,10 +52,22 @@
   },
   "translate": {
     "provider": "x",
+    "cli": {
+      "displayName": "",
+      "preset": "agy",
+      "command": "agy",
+      "model": "",
+      "effort": "",
+      "args": [],
+      "outputFormat": "json",
+      "timeoutMs": 60000,
+      "useProxy": true,
+      "proxy": ""
+    },
     "api": {
       "displayName": "",
       "model": "",
-      "baseUrl": "https://api.deepseek.com",
+      "baseUrl": "",
       "apiKey": "",
       "timeoutMs": 30000
     }
@@ -82,8 +96,8 @@
       "displayName": "X账号1",
       "provider": "xcookie",
       "userId": "0000000000000000000",
-      "includeRetweets": true,
       "includeReplies": true,
+      "includeRetweets": true,
       "maxAgeHours": 24
     }
   ]

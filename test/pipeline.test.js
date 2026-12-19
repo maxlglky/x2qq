@@ -30,10 +30,16 @@ import {
 } from '../src/xgraphql.js';
 import { isVerifiedAuthor } from '../src/fx.js';
 import {
+  buildCliInvocation,
   classifyPromo,
+  classifyPromoWithCli,
   cleanTranslation,
+  execAgentCli,
+  extractCliOutput,
+  hasApiConfig,
   translateConfig,
   translateWithApi,
+  translateWithCli,
 } from '../src/translate.js';
 import {
   formatFooterTime,
@@ -3360,5 +3366,208 @@ test('视频近期去重（videoDedupeHours）：窗口内不再重发并更新�
     assert.equal(r4.videos, 2);
   } finally {
     server.close();
+  }
+});
+
+test('Agent CLI 参数组装、输出解析与子进程调用', async () => {
+  // 1. agy 预设：-p 必须紧跟 prompt，带 --model / --effort / --disable-slash-commands / --output-format
+  const agyInv = buildCliInvocation('你好', {
+    preset: 'agy',
+    command: 'agy',
+    model: 'claude-sonnet-5-5-medium',
+    effort: 'medium',
+    outputFormat: 'json',
+    timeoutMs: 60000,
+  });
+  assert.equal(agyInv.command, 'agy');
+  assert.equal(agyInv.stdin, null);
+  assert.deepEqual(agyInv.args, [
+    '--model',
+    'claude-sonnet-5-5-medium',
+    '--effort',
+    'medium',
+    '--disable-slash-commands',
+    '--output-format',
+    'json',
+    '--print-timeout',
+    '60s',
+    '-p',
+    '你好',
+  ]);
+
+  // 2. custom 预设：带 {{prompt}} 替换参数，不带时走 stdin
+  const customArg = buildCliInvocation('hi', { preset: 'custom', command: 'my-cli', args: ['run', '{{prompt}}'] });
+  assert.deepEqual(customArg.args, ['run', 'hi']);
+  assert.equal(customArg.stdin, null);
+  const customStdin = buildCliInvocation('hi', { preset: 'custom', command: 'my-cli', args: ['run'] });
+  assert.deepEqual(customStdin.args, ['run']);
+  assert.equal(customStdin.stdin, 'hi');
+
+  // 3. extractCliOutput：支持标准 JSON、前后带噪声行的 JSON、错误状态抛错
+  assert.equal(extractCliOutput('{"status":"SUCCESS","response":"译文\\n"}', 'json'), '译文');
+  assert.equal(extractCliOutput('warn line\n{"status":"SUCCESS","response":"干净译文"}\n', 'json'), '干净译文');
+  assert.throws(() => extractCliOutput('{"status":"ERROR","response":""}', 'json'));
+  assert.throws(() => extractCliOutput('{"is_error":true,"result":"quota exceeded"}', 'json'));
+  assert.equal(extractCliOutput('  纯文本结果  ', 'text'), '纯文本结果');
+
+  // 4. execAgentCli 真实子进程调用（用当前 node 模拟 custom CLI，验证 stdin/json/非 0 退出码）
+  const okOut = await execAgentCli('hello', {
+    preset: 'custom',
+    command: process.execPath,
+    args: ['-e', 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>console.log(JSON.stringify({status:"SUCCESS",response:"echo:"+s})))'],
+    outputFormat: 'json',
+    timeoutMs: 10000,
+  });
+  assert.equal(okOut, 'echo:hello');
+
+  // custom 预设 {{prompt}} 替换不受推文内 $& / $$ 影响
+  const customDollar = buildCliInvocation('price $& and $$100', {
+    preset: 'custom',
+    command: 'my-cli',
+    args: ['--prompt', '{{prompt}}'],
+  });
+  assert.deepEqual(customDollar.args, ['--prompt', 'price $& and $$100']);
+  assert.equal(customDollar.stdin, null);
+
+  await assert.rejects(
+    execAgentCli('hello', {
+      preset: 'custom',
+      command: process.execPath,
+      args: ['-e', 'console.error("not signed in"); process.exit(1)'],
+      outputFormat: 'text',
+      timeoutMs: 10000,
+    }),
+    /退出码 1.*not signed in/,
+  );
+});
+
+test('翻译与推广判定三级降级：Agent CLI → 大模型 API → X 自动翻译 / 非推广兜底', async () => {
+  const mkCfg = ({ withApi = true } = {}) => ({
+    ...baseConfig(),
+    translate: {
+      provider: 'cli',
+      cli: {
+        displayName: 'Claude Sonnet 5.5',
+        preset: 'agy',
+        command: 'agy',
+        model: 'claude-sonnet-5-5-medium',
+        effort: 'medium',
+        outputFormat: 'json',
+        timeoutMs: 60000,
+      },
+      api: withApi
+        ? {
+            displayName: '大肥鱼',
+            model: 'deepseek-flash',
+            baseUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test',
+            timeoutMs: 30000,
+          }
+        : { displayName: '', model: '', baseUrl: '', apiKey: '' },
+    },
+  });
+
+  // 1. CLI 正常：直接走 CLI，不调 API 和 X
+  {
+    let apiCalls = 0;
+    let xCalls = 0;
+    const poller = new Poller({
+      cfg: mkCfg(),
+      qq: null,
+      store: null,
+      logger: captureLogger(),
+      request: async () => {
+        apiCalls += 1;
+        return { status: 200, data: {} };
+      },
+      runCli: async (prompt) => (prompt.includes('PROMO') ? 'PROMO' : '来自 CLI 的译文'),
+    });
+    poller.translateTweet = async () => {
+      xCalls += 1;
+      return 'X 译文';
+    };
+
+    const tr = await poller.translateBody(poller.cfg, '元のテキスト', '100');
+    assert.deepEqual(tr, { text: '来自 CLI 的译文', by: 'Claude Sonnet 5.5' });
+    const pr = await poller.checkPromo(poller.cfg, '限时优惠码 8 折购买');
+    assert.equal(pr.promo, true);
+    assert.equal(apiCalls, 0);
+    assert.equal(xCalls, 0);
+  }
+
+  // 2. CLI 不可用 → 自动降级为大模型 API
+  {
+    let xCalls = 0;
+    const poller = new Poller({
+      cfg: mkCfg({ withApi: true }),
+      qq: null,
+      store: null,
+      logger: captureLogger(),
+      request: async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const sys = body.messages[0].content;
+        const reply = sys.includes('PROMO') ? 'PROMO' : '来自 API 的降级译文';
+        return { status: 200, data: { choices: [{ message: { content: reply } }] } };
+      },
+      runCli: async () => {
+        throw new Error('找不到 Agent CLI 命令「agy」');
+      },
+    });
+    poller.translateTweet = async () => {
+      xCalls += 1;
+      return 'X 译文';
+    };
+
+    const tr = await poller.translateBody(poller.cfg, '元のテキスト', '101');
+    assert.deepEqual(tr, { text: '来自 API 的降级译文', by: '大肥鱼' });
+    const pr = await poller.checkPromo(poller.cfg, '限时优惠码');
+    assert.equal(pr.promo, true);
+    assert.equal(xCalls, 0);
+  }
+
+  // 3. CLI 不可用 + API 也失败 → 翻译降级到 X，推广判定按非推广继续
+  {
+    const poller = new Poller({
+      cfg: mkCfg({ withApi: true }),
+      qq: null,
+      store: null,
+      logger: captureLogger(),
+      request: async () => {
+        throw new Error('API 503');
+      },
+      runCli: async () => {
+        throw new Error('CLI quota exceeded');
+      },
+    });
+    poller.translateTweet = async () => '来自 X 的兜底译文';
+
+    const tr = await poller.translateBody(poller.cfg, '元のテキスト', '102');
+    assert.deepEqual(tr, { text: '来自 X 的兜底译文', by: 'X' });
+    const pr = await poller.checkPromo(poller.cfg, '普通推文');
+    assert.equal(pr.promo, false);
+  }
+
+  // 4. CLI 不可用且未配置 API → 直接降级到 X
+  {
+    let apiCalls = 0;
+    const poller = new Poller({
+      cfg: mkCfg({ withApi: false }),
+      qq: null,
+      store: null,
+      logger: captureLogger(),
+      request: async () => {
+        apiCalls += 1;
+        return { status: 500, data: {} };
+      },
+      runCli: async () => {
+        throw new Error('CLI failed');
+      },
+    });
+    poller.translateTweet = async () => '直落 X 译文';
+
+    const tr = await poller.translateBody(poller.cfg, '元のテキスト', '103');
+    assert.deepEqual(tr, { text: '直落 X 译文', by: 'X' });
+    assert.equal(apiCalls, 0);
+    assert.equal(hasApiConfig(translateConfig(poller.cfg).api), false);
   }
 });

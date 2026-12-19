@@ -21,7 +21,7 @@ import { request } from './http.js';
 import { Poller } from './poller.js';
 import { QQClient } from './qq.js';
 import { Store } from './store.js';
-import { translateConfig } from './translate.js';
+import { hasApiConfig, translateConfig } from './translate.js';
 import { createLogger, readJson, targetLabel, truncate } from './util.js';
 import { XCookieClient, extractTimelineItems } from './xgraphql.js';
 
@@ -87,9 +87,21 @@ const DEFAULTS = {
     timeZone: 'Asia/Shanghai',
   },
   net: { proxy: '' },
-  // 翻译：provider = 'x' 用 X 自带翻译；'api' 走大模型（失败自动回退到 X）
+  // 翻译：provider = 'cli' 走 Agent CLI（失败降级 api → x）；'api' 走大模型（失败降级 x）；'x' 用 X 自带翻译
   translate: {
     provider: 'x',
+    cli: {
+      displayName: '',
+      preset: 'agy',
+      command: 'agy',
+      model: '',
+      effort: '',
+      args: [],
+      outputFormat: 'json',
+      timeoutMs: 60000,
+      useProxy: true,
+      proxy: '',
+    },
     api: {
       displayName: '',
       model: '',
@@ -476,10 +488,16 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           store.setTranslate(openid, wantOn);
           await store.save();
           const tConf = translateConfig(cfg);
-          const providerDesc =
-            tConf.provider === 'api'
-              ? `大模型（${tConf.api.displayName || tConf.api.model || 'AI'}，失败自动回退 X 翻译）`
-              : 'X 自带的中文翻译';
+          let providerDesc = 'X 自带的中文翻译';
+          if (tConf.provider === 'cli') {
+            const name = tConf.cli.displayName || tConf.cli.model || tConf.cli.command || 'Agent CLI';
+            const fallbackDesc = hasApiConfig(tConf.api)
+              ? '失败自动降级大模型 API / X 翻译'
+              : '失败自动回退 X 翻译';
+            providerDesc = `Agent CLI（${name}，${fallbackDesc}）`;
+          } else if (tConf.provider === 'api') {
+            providerDesc = `大模型（${tConf.api.displayName || tConf.api.model || 'AI'}，失败自动回退 X 翻译）`;
+          }
           replyText = wantOn
             ? `✅ 已开启翻译：之后推送的推文会使用${providerDesc}。`
             : '🔕 已关闭翻译：之后推送的推文保留原文。';
@@ -511,7 +529,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           await store.save();
           replyText = wantOn
             ? '✅ 已开启推广内容转发：之后不再做推广判定，所有新推都会推。'
-            : '🔕 已关闭推广内容转发：新推会先让大模型判断，是推广内容就不推。\n（需要 translate.provider = api，否则判定会跳过）';
+            : '🔕 已关闭推广内容转发：新推会先让大模型判断，是推广内容就不推。\n（需要 translate.provider = cli 或 api，否则判定会跳过）';
           logger.info(`${targetLabel(openid)} 推广转发 → ${wantOn ? '开' : '关'}`);
         } else {
           const here = String(openid).startsWith('c2c:') ? '本会话' : '本群';
