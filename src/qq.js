@@ -215,6 +215,7 @@ export class QQClient {
     ].filter(Boolean);
 
     const headerTtlMs = Math.max(0, (this.cfg.forward?.headerCacheHours ?? 2) * 3600_000);
+    const avatarTtlHours = Math.max(0, Number(this.cfg.forward?.avatarCacheHours ?? 168) || 0);
     const freshHeader = (key) => {
       const hit = this.headerCache.get(key);
       if (!hit) return null;
@@ -234,11 +235,11 @@ export class QQClient {
       try {
         const local = await this.downloadImage(candidate);
         if (!local) continue;
+        // 复用 state.media.json 缓存（uploadMarkdownImage 会先通过 verifyMediaCache 核对素材库存活，
+        // 被回收的死链会自动清掉并重传，活着的链接直接复用，避免重启后频繁重传浪费配额或遇超时掉头像）
         const uploaded = await this.uploadMarkdownImage(local.buffer, {
           ...imageMeta(local),
-          // 头像每次进程启动重传一张新的：素材被回收后旧链接会失效（表现为头像空白），
-          // 头像只有十几 KB，重传成本可以忽略。
-          force: true,
+          ttlHours: avatarTtlHours,
         });
         this.headerCache.set(candidate, { url: uploaded.url, at: Date.now() });
         out.avatar = uploaded.url;
@@ -263,8 +264,7 @@ export class QQClient {
           const uploaded = await this.uploadMarkdownImage(buf, {
             contentType: 'image/png',
             fileName: 'verified.png',
-            // 同理：徽章也每次重传，避免引用已被回收的素材
-            force: true,
+            ttlHours: avatarTtlHours,
           });
           this.headerCache.set(key, { url: uploaded.url, at: Date.now() });
           out.badge = uploaded.url;
@@ -573,10 +573,17 @@ export class QQClient {
       return await this.doUploadMarkdownImage(buffer, { md5, contentType, fileName });
     } catch (err) {
       // 40035007 = 素材配额爆了，回收一批旧素材后再试一次
-      if (Number(err?.code) !== 40035007) throw err;
-      const freed = await this.pruneMediaIfNeeded({ force: true });
-      if (!freed) throw err;
-      return this.doUploadMarkdownImage(buffer, { md5, contentType, fileName });
+      if (Number(err?.code) === 40035007) {
+        const freed = await this.pruneMediaIfNeeded({ force: true });
+        if (!freed) throw err;
+        return this.doUploadMarkdownImage(buffer, { md5, contentType, fileName });
+      }
+      // 瞬态网络故障（请求超时 / 连接重置）自动重试一次，避免偶发抖动导致头像或配图丢失
+      if (/请求超时|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|TLS/i.test(String(err?.message || ''))) {
+        await sleep(600);
+        return this.doUploadMarkdownImage(buffer, { md5, contentType, fileName });
+      }
+      throw err;
     }
   }
 

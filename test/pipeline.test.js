@@ -3775,3 +3775,58 @@ test('Agent CLI 瞬断自动重试：首次偶发 OAuth/网络失败重试一次
   );
   assert.equal(promoCalls, 1);
 });
+
+test('prepareHeader 复用经核对存活的头像缓存，且素材上传偶发超时会自动重试一次', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-avatar-'));
+  const statePath = join(dir, 'state.json');
+  const avatarBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const md5 = createHash('md5').update(avatarBytes).digest('hex');
+
+  // 预置 state.media.json 里有一条 1 小时前上传过的头像缓存
+  await writeFile(
+    join(dir, 'state.media.json'),
+    JSON.stringify({
+      [md5]: { url: 'qqbot-media://image/v1/ALIVE_AVATAR', previewUrl: null, at: Date.now() - 3600_000 },
+    }),
+    'utf8',
+  );
+
+  // 1. 素材库里该头像仍存活：prepareHeader 应直接复用，不触发重传
+  {
+    const qq = new QQClient(
+      { ...baseConfig({ forward: { avatarCacheHours: 168 } }), statePath },
+      captureLogger(),
+    );
+    let uploadCalls = 0;
+    qq.downloadImage = async () => ({ buffer: avatarBytes, name: 'avatar.jpg' });
+    qq.listAllMedia = async () => [{ image_id: '1', url: 'qqbot-media://image/v1/ALIVE_AVATAR' }];
+    qq.pruneMediaIfNeeded = async () => 0;
+    qq.doUploadMarkdownImage = async () => {
+      uploadCalls += 1;
+      return { url: 'qqbot-media://image/v1/NEW_AVATAR', previewUrl: null };
+    };
+    const h = await qq.prepareHeader({ avatarUrls: ['https://pbs.twimg.com/profile_images/1/a.jpg'] });
+    assert.equal(h.avatar, 'qqbot-media://image/v1/ALIVE_AVATAR');
+    assert.equal(uploadCalls, 0, '素材库里仍存活的头像缓存应直接复用，避免重启强行重传');
+  }
+
+  // 2. 素材库里已淘汰且首次重传偶发请求超时：应自动重试一次并成功拿到新头像
+  {
+    const qq = new QQClient(
+      { ...baseConfig({ forward: { avatarCacheHours: 168 } }), statePath },
+      captureLogger(),
+    );
+    let uploadCalls = 0;
+    qq.downloadImage = async () => ({ buffer: avatarBytes, name: 'avatar.jpg' });
+    qq.listAllMedia = async () => []; // 线上已被回收，verifyMediaCache 会清掉死链
+    qq.pruneMediaIfNeeded = async () => 0;
+    qq.doUploadMarkdownImage = async () => {
+      uploadCalls += 1;
+      if (uploadCalls === 1) throw new Error('请求超时');
+      return { url: 'qqbot-media://image/v1/RETRIED_AVATAR', previewUrl: null };
+    };
+    const h = await qq.prepareHeader({ avatarUrls: ['https://pbs.twimg.com/profile_images/1/a.jpg'] });
+    assert.equal(h.avatar, 'qqbot-media://image/v1/RETRIED_AVATAR');
+    assert.equal(uploadCalls, 2, '上传偶发请求超时应自动重试一次');
+  }
+});

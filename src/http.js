@@ -182,12 +182,15 @@ function once(url, opts) {
       headers['content-length'] = Buffer.byteLength(opts.body);
     }
 
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT;
     const options = {
       method: opts.method || 'GET',
       hostname: target.hostname,
       port: target.port || (isHttps ? 443 : 80),
       path: target.pathname + target.search,
       headers,
+      // 显式透传 timeout，避免 Node 24 globalAgent 默认 5000ms idle timeout 提前干扰长请求
+      timeout: timeoutMs,
     };
     if (isHttps && opts.proxy) options.agent = tunnelAgent(opts.proxy);
 
@@ -239,7 +242,7 @@ function once(url, opts) {
       res.on('error', reject);
     });
 
-    req.setTimeout(opts.timeoutMs ?? DEFAULT_TIMEOUT, () => {
+    req.setTimeout(timeoutMs, () => {
       req.destroy(new Error('请求超时'));
     });
     req.on('error', reject);
