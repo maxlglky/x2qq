@@ -99,6 +99,7 @@ const DEFAULTS = {
       args: [],
       outputFormat: 'json',
       timeoutMs: 60000,
+      retries: 1,
       cooldownMs: 180000,
       useProxy: true,
       proxy: '',

@@ -3720,3 +3720,58 @@ test('Agent CLI 吐出完整 JSON 后立即早返回，不因退出清理慢而�
     /调用超时/,
   );
 });
+
+test('Agent CLI 瞬断自动重试：首次偶发 OAuth/网络失败重试一次成功，找不到命令不重试', async () => {
+  // 1. 首次触发交互式 OAuth（代理瞬断导致静默认证失败），重试一次后成功
+  let calls = 0;
+  const out = await translateWithCli(
+    'こんにちは',
+    { preset: 'agy', command: 'agy', retries: 1 },
+    {
+      retryDelayMs: 0,
+      runCli: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error('Agent CLI 需要登录或触发了交互式 OAuth，已中止并降级');
+        return '你好';
+      },
+    },
+  );
+  assert.equal(out, '你好');
+  assert.equal(calls, 2);
+
+  // 2. 找不到命令属于确定性错误，不浪费时间重试
+  let enoentCalls = 0;
+  await assert.rejects(
+    translateWithCli(
+      'こんにちは',
+      { preset: 'agy', command: 'agy', retries: 2 },
+      {
+        retryDelayMs: 0,
+        runCli: async () => {
+          enoentCalls += 1;
+          throw new Error('找不到 Agent CLI 命令「agy」');
+        },
+      },
+    ),
+    /找不到 Agent CLI 命令/,
+  );
+  assert.equal(enoentCalls, 1);
+
+  // 3. retries: 0 关闭重试，且推广判定同样遵守 retries 配置
+  let promoCalls = 0;
+  await assert.rejects(
+    classifyPromoWithCli(
+      '限时折扣',
+      { preset: 'agy', command: 'agy', retries: 0 },
+      {
+        retryDelayMs: 0,
+        runCli: async () => {
+          promoCalls += 1;
+          throw new Error('Agent CLI 调用超时（60s）');
+        },
+      },
+    ),
+    /超时/,
+  );
+  assert.equal(promoCalls, 1);
+});

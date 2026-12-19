@@ -314,6 +314,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `translate.cli.args` | `[]` | 额外附加参数；`preset: "custom"` 时可用 `{{prompt}}` 占位（未写占位符则通过 stdin 传入） |
 | `translate.cli.outputFormat` | `json`（`agy`/`claude`）或 `text` | 输出解析格式：`json` 提取 `response` / `result` 字段，`text` 直接读 stdout |
 | `translate.cli.timeoutMs` | `60000` | 单次 CLI 调用超时（毫秒）；`json` 模式吐出完整结果即返回（不等退出清理），检测到交互式登录提示会立即中止降级 |
+| `translate.cli.retries` | `1` | 瞬断重试次数（如代理 TLS 握手抖动导致静默认证偶发失败时，间隔 1s 自动重试；找不到命令/缺配置不重试；`0` = 不重试，上限 `3`） |
 | `translate.cli.cooldownMs` | `180000` | CLI 失败或超时后的熔断冷却时长（毫秒，默认 3 分钟），冷却内直接降级避免连环卡顿；`0` = 不冷却 |
 | `translate.cli.useProxy` | `true` | 是否自动把 `net.proxy` 注入子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` |
 | `translate.cli.proxy` | — | 单独为 CLI 指定代理（留空则按 `useProxy` 决定是否继承 `net.proxy`） |
@@ -338,6 +339,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
     "args": [],                           // 额外参数；custom 预设支持 {{prompt}} 占位
     "outputFormat": "json",               // json / text
     "timeoutMs": 60000,
+    "retries": 1,                         // 代理瞬断/静默认证偶发失败时自动重试次数
     "cooldownMs": 180000,                 // 失败后冷却 3 分钟直接走降级，避免连环超时
     "useProxy": true,                     // 自动继承 net.proxy 到子进程环境变量
     "proxy": ""                           // 留空则按 useProxy 决定

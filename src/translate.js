@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { requestJson } from './http.js';
+import { sleep } from './util.js';
 
 /**
  * 推文翻译与推广判定：支持 Agent CLI（如 agy / claude / codex / gemini / custom）
@@ -54,6 +55,11 @@ export function translateConfig(cfg = {}) {
     rawCooldown === '' || rawCooldown === null || rawCooldown === undefined || typeof rawCooldown === 'boolean'
       ? NaN
       : Number(rawCooldown);
+  const rawRetries = cli.retries;
+  const parsedRetries =
+    rawRetries === '' || rawRetries === null || rawRetries === undefined || typeof rawRetries === 'boolean'
+      ? NaN
+      : Math.floor(Number(rawRetries));
   return {
     provider,
     cli: {
@@ -65,6 +71,7 @@ export function translateConfig(cfg = {}) {
       args: Array.isArray(cli.args) ? cli.args.map((a) => String(a)) : [],
       outputFormat: normalizeCliOutputFormat(cli.outputFormat, preset),
       timeoutMs: Number(cli.timeoutMs) > 0 ? Number(cli.timeoutMs) : 60000,
+      retries: Number.isFinite(parsedRetries) && parsedRetries >= 0 ? Math.min(parsedRetries, 3) : 1,
       cooldownMs: Number.isFinite(parsedCooldown) && parsedCooldown >= 0 ? parsedCooldown : 180000,
       useProxy: cli.useProxy !== false,
       proxy: String(cli.proxy || '').trim(),
@@ -404,6 +411,41 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
   });
 }
 
+/** 这类错误是确定性配置/环境问题，重试没有意义。 */
+function isNonRetryableCliError(err) {
+  const msg = String(err?.message || '');
+  return /找不到 Agent CLI 命令|Agent CLI 配置不全|不支持的 Agent CLI 预设/.test(msg);
+}
+
+/** 带有限次自动重试的 Agent CLI 调用（用于吸收代理 TLS 握手抖动导致的静默认证瞬断）。 */
+async function invokeCliWithRetry(
+  prompt,
+  cliCfg = {},
+  { runCli = execAgentCli, netProxy = '', logger, retryDelayMs = 1000 } = {},
+) {
+  const rawRetries = cliCfg.retries;
+  const parsed =
+    rawRetries === '' || rawRetries === null || rawRetries === undefined || typeof rawRetries === 'boolean'
+      ? NaN
+      : Math.floor(Number(rawRetries));
+  const retries = Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 3) : 1;
+
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await runCli(prompt, cliCfg, { netProxy, logger });
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= retries || isNonRetryableCliError(err)) throw err;
+      logger?.warn?.(
+        `Agent CLI 调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
+      );
+      if (retryDelayMs > 0) await sleep(retryDelayMs);
+    }
+  }
+  throw lastErr;
+}
+
 /**
  * 调用本地 Agent CLI 翻译一段文本。
  * @returns {Promise<string>} 译文；命令缺失、超时、鉴权失败或返回空时抛错
@@ -411,12 +453,12 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
 export async function translateWithCli(
   text,
   cliCfg = {},
-  { runCli = execAgentCli, netProxy = '', logger } = {},
+  { runCli = execAgentCli, netProxy = '', logger, retryDelayMs = 1000 } = {},
 ) {
   const source = String(text || '').trim();
   if (!source) return '';
   const prompt = buildCliPrompt(SYSTEM_PROMPT, source);
-  const raw = await runCli(prompt, cliCfg, { netProxy, logger });
+  const raw = await invokeCliWithRetry(prompt, cliCfg, { runCli, netProxy, logger, retryDelayMs });
   const out = cleanTranslation(raw);
   if (!out) throw new Error('Agent CLI 没有返回译文');
   logger?.debug?.(`Agent CLI 翻译完成：${source.length} 字 → ${out.length} 字`);
@@ -511,12 +553,12 @@ function parsePromoAnswer(raw, reasoning = '') {
 export async function classifyPromoWithCli(
   text,
   cliCfg = {},
-  { runCli = execAgentCli, netProxy = '', logger } = {},
+  { runCli = execAgentCli, netProxy = '', logger, retryDelayMs = 1000 } = {},
 ) {
   const source = String(text || '').trim();
   if (!source) return { promo: false, answer: 'EMPTY' };
   const prompt = buildCliPrompt(PROMO_PROMPT, source.slice(0, 2000));
-  const raw = await runCli(prompt, cliCfg, { netProxy, logger });
+  const raw = await invokeCliWithRetry(prompt, cliCfg, { runCli, netProxy, logger, retryDelayMs });
   const result = parsePromoAnswer(raw);
   logger?.debug?.(`Agent CLI 推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
   return result;
