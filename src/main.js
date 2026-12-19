@@ -98,7 +98,7 @@ const DEFAULTS = {
       effort: '',
       args: [],
       outputFormat: 'json',
-      timeoutMs: 35000,
+      timeoutMs: 60000,
       cooldownMs: 180000,
       useProxy: true,
       proxy: '',

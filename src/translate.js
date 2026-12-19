@@ -64,7 +64,7 @@ export function translateConfig(cfg = {}) {
       effort: String(cli.effort || '').trim(),
       args: Array.isArray(cli.args) ? cli.args.map((a) => String(a)) : [],
       outputFormat: normalizeCliOutputFormat(cli.outputFormat, preset),
-      timeoutMs: Number(cli.timeoutMs) > 0 ? Number(cli.timeoutMs) : 35000,
+      timeoutMs: Number(cli.timeoutMs) > 0 ? Number(cli.timeoutMs) : 60000,
       cooldownMs: Number.isFinite(parsedCooldown) && parsedCooldown >= 0 ? parsedCooldown : 180000,
       useProxy: cli.useProxy !== false,
       proxy: String(cli.proxy || '').trim(),
@@ -117,7 +117,7 @@ export function buildCliInvocation(prompt, cliCfg = {}) {
   const effort = String(cliCfg.effort || '').trim();
   const extraArgs = Array.isArray(cliCfg.args) ? cliCfg.args.map((a) => String(a)) : [];
   const outputFormat = normalizeCliOutputFormat(cliCfg.outputFormat, preset);
-  const timeoutSec = Math.max(1, Math.ceil((Number(cliCfg.timeoutMs) || 35000) / 1000));
+  const timeoutSec = Math.max(1, Math.ceil((Number(cliCfg.timeoutMs) || 60000) / 1000));
 
   switch (preset) {
     case 'agy': {
@@ -246,7 +246,7 @@ const INTERACTIVE_AUTH_RE =
  */
 export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) {
   const { command, args, stdin } = buildCliInvocation(prompt, cliCfg);
-  const timeoutMs = Number(cliCfg.timeoutMs) > 0 ? Number(cliCfg.timeoutMs) : 35000;
+  const timeoutMs = Number(cliCfg.timeoutMs) > 0 ? Number(cliCfg.timeoutMs) : 60000;
   const outputFormat = normalizeCliOutputFormat(cliCfg.outputFormat, normalizeCliPreset(cliCfg.preset));
 
   let workdir = join(tmpdir(), 'x2qq-agent-cli');
@@ -291,15 +291,53 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
       stdio: [stdin !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
 
-    const timer = setTimeout(() => {
-      terminateProcessTree(child);
-      finish(new Error(`Agent CLI 调用超时（${Math.round(timeoutMs / 1000)}s）`));
-    }, timeoutMs);
-
     const outChunks = [];
     const errChunks = [];
     let outBytes = 0;
     let errBytes = 0;
+
+    // 收到完整 JSON 响应后不等子进程做完退出清理（如 agy 关闭 language server）就直接返回，
+    // 给子进程留 3s 自然退出，超时才兜底清理进程树。
+    const resolveEarlyWithCleanup = (text) => {
+      finish(null, text);
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const cleanup = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          terminateProcessTree(child);
+        }
+      }, 3000);
+      cleanup.unref?.();
+      child.once('close', () => clearTimeout(cleanup));
+    };
+
+    const tryParseEarlyJson = () => {
+      if (settled || outputFormat !== 'json') return;
+      const stdout = Buffer.concat(outChunks).toString('utf8');
+      if (!stdout.includes('}')) return;
+      try {
+        const text = extractCliOutput(stdout, 'json');
+        if (text) resolveEarlyWithCleanup(text);
+      } catch {
+        /* 尚未输出完整 JSON 或状态异常，继续等待完整输出或进程退出 */
+      }
+    };
+
+    const timer = setTimeout(() => {
+      // 超时前仅在 json 模式下检查一次是否已吐出完整合法 JSON（text 模式下超时时的 stdout 可能是半截输出，不能当成成功）
+      if (!settled && outputFormat === 'json' && outChunks.length) {
+        try {
+          const text = extractCliOutput(Buffer.concat(outChunks).toString('utf8'), 'json');
+          if (text) {
+            resolveEarlyWithCleanup(text);
+            return;
+          }
+        } catch {
+          /* 确实没有拿到可用结果 */
+        }
+      }
+      terminateProcessTree(child);
+      finish(new Error(`Agent CLI 调用超时（${Math.round(timeoutMs / 1000)}s）`));
+    }, timeoutMs);
 
     let errProbe = '';
     let outProbe = '';
@@ -328,6 +366,7 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
       outBytes += chunk.length;
       if (outBytes <= CLI_MAX_OUTPUT_BYTES) outChunks.push(chunk);
       inspectInteractiveAuth(chunk, 'stdout');
+      tryParseEarlyJson();
     });
     child.stderr.on('data', (chunk) => {
       errBytes += chunk.length;

@@ -3691,3 +3691,32 @@ test('Agent CLI 交互登录立即中止；Markdown 降级纯文本保留译文�
     server.close();
   }
 });
+
+test('Agent CLI 吐出完整 JSON 后立即早返回，不因退出清理慢而被误杀超时', async () => {
+  const t0 = Date.now();
+  const out = await execAgentCli('hello', {
+    preset: 'custom',
+    command: process.execPath,
+    // 模拟 agy 输出完整 JSON 后还在后台做 10s 清理未退出
+    args: [
+      '-e',
+      'console.log(JSON.stringify({status:"SUCCESS",response:"已拿到的译文"})); setTimeout(() => {}, 10000);',
+    ],
+    outputFormat: 'json',
+    timeoutMs: 2500,
+  });
+  assert.equal(out, '已拿到的译文');
+  assert.ok(Date.now() - t0 < 2000, '收到完整 JSON 后应立即返回，无需等待进程退出或撞超时');
+
+  // text 模式下只吐出半截文本后卡死超时，必须按超时报错而不能把半截文本当成功结果
+  await assert.rejects(
+    execAgentCli('hello', {
+      preset: 'custom',
+      command: process.execPath,
+      args: ['-e', 'process.stdout.write("半截译文..."); setTimeout(() => {}, 10000);'],
+      outputFormat: 'text',
+      timeoutMs: 800,
+    }),
+    /调用超时/,
+  );
+});
