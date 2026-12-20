@@ -4,9 +4,14 @@ title x2qq
 cd /d "%~dp0"
 if not exist logs mkdir logs
 if exist .stop del /q .stop >nul 2>&1
-if not exist ".proxy\config.yaml" node scripts\prepare-local-proxy.mjs
+if not defined PROXY_PORT set "PROXY_PORT=17899"
+if not defined PROXY_CONTROLLER_PORT set "PROXY_CONTROLLER_PORT=17898"
+node scripts\prepare-local-proxy.mjs
 if not defined CLASH_EXE set "CLASH_EXE=C:\Program Files\ClashForWindows\resources\static\files\win\x64\clash-win64.exe"
-powershell -NoProfile -Command "if (-not (Get-NetTCPConnection -LocalPort 17899 -State Listen -ErrorAction SilentlyContinue)) { Start-Process -WindowStyle Hidden -FilePath '%CLASH_EXE%' -ArgumentList '-d','.proxy','-f','.proxy\config.yaml' }"
+if exist ".proxy\config.yaml" if exist "%CLASH_EXE%" (
+  powershell -NoProfile -Command "$p = Get-NetTCPConnection -LocalPort %PROXY_PORT% -State Listen -ErrorAction SilentlyContinue; $c = Get-NetTCPConnection -LocalPort %PROXY_CONTROLLER_PORT% -State Listen -ErrorAction SilentlyContinue; if ($p -and -not $c) { $p | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 300; $p = $null }; if (-not $p) { Start-Process -WindowStyle Hidden -FilePath '%CLASH_EXE%' -ArgumentList '-d','.proxy','-f','.proxy\config.yaml'; exit 10 }"
+  if errorlevel 10 node scripts\prepare-local-proxy.mjs --apply-selected
+)
 echo.
 echo  ============================================
 echo   x2qq  X -> QQ forwarder

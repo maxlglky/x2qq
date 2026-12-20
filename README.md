@@ -196,16 +196,16 @@ queryId：UserTweets=… UserByScreenName=…
 如果要用本地代理拉 X：
 
 ```bat
-rem 1. 用你的 Clash 订阅生成一份只监听本机 17899 的配置
-node scripts\prepare-local-proxy.mjs C:\path\to\profile.yml 17899
+rem 1. 用你的 Clash 订阅生成一份只监听本机 17899 的配置（不传路径时自动读取 Clash 当前激活订阅）
+node scripts\prepare-local-proxy.mjs
+rem 也可以显式指定订阅文件与端口：
+rem node scripts\prepare-local-proxy.mjs C:\path\to\profile.yml 17899 17898
 
 rem 2. 告诉 start.cmd 用哪个 clash 可执行文件（不设就用 ClashForWindows 的默认路径）
 set CLASH_EXE=C:\path\to\clash-win64.exe
 ```
 
-`start.cmd` 的处理顺序：没有 `.proxy/config.yaml` 就先跑上面的脚本生成；
-17899 没在监听就用 `CLASH_EXE` 把这份配置拉起来（窗口隐藏）。脚本只改端口和局域网开关，
-不动订阅内容；也支持 `CLASH_PROFILE` / `PROXY_PORT` / `PROXY_CONTROLLER_PORT` 环境变量。
+`start.cmd` 的处理顺序：每次启动都会先运行 `scripts\prepare-local-proxy.mjs`，自动把 Clash 当前激活的订阅同步到 `.proxy/config.yaml`（统一改写为仅监听本机的 `mixed-port: 17899` + `external-controller: 127.0.0.1:17898`，不动节点和规则）；若 `17899` 没在监听就用 `CLASH_EXE` 隐藏拉起并同步代理组节点选择，若已在运行且订阅有变化则通过本机 controller 热重载配置。也支持 `CLASH_PROFILE` / `PROXY_PORT` / `PROXY_CONTROLLER_PORT` 环境变量。
 
 ### 用 AI Agent 部署
 

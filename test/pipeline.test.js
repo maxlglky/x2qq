@@ -29,6 +29,7 @@ import {
   isOwnTimelineItem,
 } from '../src/xgraphql.js';
 import { isVerifiedAuthor } from '../src/fx.js';
+import { parseClashListYaml, rewriteClashConfig } from '../scripts/prepare-local-proxy.mjs';
 import {
   buildCliInvocation,
   classifyPromo,
@@ -3829,4 +3830,74 @@ test('prepareHeader 复用经核对存活的头像缓存，且素材上传偶发
     assert.equal(h.avatar, 'qqbot-media://image/v1/RETRIED_AVATAR');
     assert.equal(uploadCalls, 2, '上传偶发请求超时应自动重试一次');
   }
+});
+
+test('prepare-local-proxy：解析 Clash list.yml 激活订阅并兼容 port/mixed-port 两种配置格式', () => {
+  const listYaml = [
+    'files:',
+    '  - url: ""',
+    '    time: 1000.yml',
+    '    name: config.yaml',
+    '    selected: []',
+    '  - time: 2000.yml',
+    '    name: SubA.yaml',
+    '    selected:',
+    '      - name: 🔰 选择节点',
+    '        now: 🇯🇵 日本S03 | IEPL',
+    '      - name: GLOBAL',
+    '        now: "DIRECT"',
+    'index: 1',
+    '',
+  ].join('\n');
+
+  const parsed = parseClashListYaml(listYaml);
+  assert.equal(parsed.index, 1);
+  assert.equal(parsed.files.length, 2);
+  assert.equal(parsed.files[1].time, '2000.yml');
+  assert.equal(parsed.files[1].name, 'SubA.yaml');
+  assert.deepEqual(parsed.files[1].selected, [
+    { name: '🔰 选择节点', now: '🇯🇵 日本S03 | IEPL' },
+    { name: 'GLOBAL', now: 'DIRECT' },
+  ]);
+
+  // 1. 源配置只有 port / socks-port + secret（没有 mixed-port）
+  const legacyCfg = [
+    'port: 7890',
+    'socks-port: 7891',
+    'allow-lan: true',
+    'mode: Rule',
+    'external-controller: 0.0.0.0:9090',
+    'secret: top-secret',
+    'proxies:',
+    '  - name: node-a',
+    '    port: 443',
+  ].join('\n');
+  const rewritten1 = rewriteClashConfig(legacyCfg, { httpPort: 17899, controllerPort: 17898 });
+  assert.match(rewritten1, /^mixed-port: 17899$/m);
+  assert.match(rewritten1, /^allow-lan: false$/m);
+  assert.match(rewritten1, /^external-controller: '127\.0\.0\.1:17898'$/m);
+  assert.doesNotMatch(rewritten1, /^port:/m, '顶层 port 应移除，改由 mixed-port 接管');
+  assert.doesNotMatch(rewritten1, /^socks-port:/m);
+  assert.doesNotMatch(rewritten1, /^secret:/m, '顶层 secret 应移除');
+  assert.match(rewritten1, /^    port: 443$/m, '节点缩进里的 port 不能误删');
+
+  // 2. 源配置只有 mixed-port（没有 external-controller）
+  const mixedCfg = [
+    'mixed-port: 7890',
+    'allow-lan: false',
+    'mode: rule',
+    'rules:',
+    '  - MATCH,PROXY',
+  ].join('\n');
+  const rewritten2 = rewriteClashConfig(mixedCfg, { httpPort: 17899, controllerPort: 17898 });
+  assert.match(rewritten2, /^mixed-port: 17899$/m);
+  assert.match(rewritten2, /^external-controller: '127\.0\.0\.1:17898'$/m, '缺失 controller 时应自动补上');
+  assert.match(rewritten2, /^mode: rule$/m);
+
+  // 3. 源配置带 YAML 文档起始符 `---` 时不能把 header 与正文拆成两个文档
+  const docStartCfg = ['---', 'port: 7890', 'proxies:', '  - name: node-b'].join('\n');
+  const rewritten3 = rewriteClashConfig(docStartCfg, { httpPort: 17899, controllerPort: 17898 });
+  assert.doesNotMatch(rewritten3, /^---$/m, '前导 --- 应剥离，避免破坏单文档结构');
+  assert.match(rewritten3, /^mixed-port: 17899$/m);
+  assert.match(rewritten3, /^proxies:$/m);
 });
