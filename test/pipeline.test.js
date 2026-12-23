@@ -35,9 +35,12 @@ import {
   classifyPromo,
   classifyPromoWithCli,
   cleanTranslation,
+  computeRouteCooldownMs,
   execAgentCli,
   extractCliOutput,
+  formatRouteChain,
   hasApiConfig,
+  parseQuotaResetMs,
   translateConfig,
   translateWithApi,
   translateWithCli,
@@ -3900,4 +3903,276 @@ test('prepare-local-proxy：解析 Clash list.yml 激活订阅并兼容 port/mix
   assert.doesNotMatch(rewritten3, /^---$/m, '前导 --- 应剥离，避免破坏单文档结构');
   assert.match(rewritten3, /^mixed-port: 17899$/m);
   assert.match(rewritten3, /^proxies:$/m);
+});
+
+test('模型路由配置解析：支持 cli.routes、api.routes、跨通道 translate.routes 与配额冷却解析', () => {
+  // 1. cli.routes 继承父级公共配置，切换 model 不泄露父级 displayName，切换 preset 自动重置 command/outputFormat
+  const conf = translateConfig({
+    translate: {
+      provider: 'cli',
+      cli: {
+        displayName: 'Claude Sonnet 5.5',
+        preset: 'agy',
+        command: 'agy',
+        model: 'claude-sonnet-5-5-low',
+        effort: 'low',
+        outputFormat: 'json',
+        proxy: 'http://127.0.0.1:17899',
+        routes: [
+          { displayName: 'Claude Sonnet 5.5', model: 'claude-sonnet-5-5-low', effort: 'low' },
+          { displayName: 'Gemini Helium', model: 'gemini-helium-low', effort: 'low' },
+          { model: 'gemini-4-neon-low' }, // 未写 displayName 时不应继承父级 Claude Sonnet 5.5
+          { preset: 'codex', model: 'o4-mini' }, // 切换 preset 后 command / outputFormat 应随新预设
+          { displayName: '禁用路由', model: 'disabled-model', enabled: false },
+        ],
+      },
+      api: {
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-a',
+        routes: [
+          { displayName: '主力API', model: 'api-model-a' },
+          { displayName: '备用API', model: 'gpt-4o-mini', baseUrl: 'https://api2.example.com/v1', apiKey: 'sk-b' },
+          { displayName: '缺密钥忽略', model: 'bad', apiKey: '' },
+        ],
+      },
+    },
+  });
+
+  assert.equal(conf.cli.routes.length, 4);
+  assert.equal(conf.cli.routes[0].label, 'Claude Sonnet 5.5');
+  assert.equal(conf.cli.routes[1].label, 'Gemini Helium');
+  assert.equal(conf.cli.routes[1].proxy, 'http://127.0.0.1:17899', '子路由应继承父级 proxy');
+  assert.equal(conf.cli.routes[2].label, 'gemini-4-neon-low', '换模型未写 displayName 时回退模型 ID');
+  assert.equal(conf.cli.routes[3].command, 'codex', '切换 preset 应重置默认命令');
+  assert.equal(conf.cli.routes[3].outputFormat, 'text', '切换 preset 应重置默认输出格式');
+  assert.equal(conf.api.routes.length, 2);
+  assert.equal(conf.routes.length, 6);
+  assert.equal(
+    formatRouteChain(conf),
+    'Claude Sonnet 5.5 → Gemini Helium → gemini-4-neon-low → o4-mini → 主力API → 备用API → X 自动翻译',
+  );
+  assert.equal(hasApiConfig(conf.api), true);
+
+  // 2. 顶层 translate.routes 跨通道自由混排（CLI → API → CLI）
+  const mixed = translateConfig({
+    translate: {
+      provider: 'auto',
+      routes: [
+        { type: 'cli', displayName: '主CLI', model: 'claude-sonnet-5-5-low' },
+        { type: 'api', displayName: '中段API', model: 'deepseek-flash' },
+        { displayName: '兜底CLI', preset: 'agy', model: 'gemini-helium-low' }, // 省略 type 自动推断为 cli
+      ],
+      cli: { preset: 'agy', command: 'agy', effort: 'low' },
+      api: { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-a' },
+    },
+  });
+  assert.deepEqual(
+    mixed.routes.map((r) => `${r.type}:${r.label}`),
+    ['cli:主CLI', 'api:中段API', 'cli:兜底CLI'],
+  );
+
+  // provider = 'x' 时即使写了 routes 也不启用
+  const xOnly = translateConfig({
+    translate: {
+      provider: 'x',
+      routes: [{ type: 'cli', displayName: '主CLI', model: 'm' }],
+    },
+  });
+  assert.equal(xOnly.routes.length, 0);
+  assert.equal(formatRouteChain(xOnly), 'X 自带的中文翻译');
+
+  // 3. 配额重置时间解析与上限封顶（30 分钟），cooldownMs=0 始终禁用冷却
+  assert.equal(parseQuotaResetMs(new Error('Third-party quota reached. Resets in 78h56m15s.')), (78 * 3600 + 56 * 60 + 15) * 1000);
+  assert.equal(parseQuotaResetMs(new Error('Resets in 5m30s')), 330_000);
+  assert.equal(
+    computeRouteCooldownMs({ cooldownMs: 180000 }, new Error('Resets in 78h56m15s')),
+    30 * 60_000,
+    '超长重置时间应封顶 30 分钟',
+  );
+  assert.equal(computeRouteCooldownMs({ cooldownMs: 180000 }, new Error('Resets in 10m')), 600_000);
+  assert.equal(computeRouteCooldownMs({ cooldownMs: 0 }, new Error('Resets in 78h56m15s')), 0);
+});
+
+test('Agent CLI 多模型路由故障切换：主模型配额耗尽无重试切备模，且单路由独立冷却不阻塞备模', async () => {
+  const cfg = {
+    ...baseConfig(),
+    translate: {
+      provider: 'cli',
+      cli: {
+        displayName: 'Primary CLI',
+        preset: 'agy',
+        command: 'agy',
+        model: 'primary-cli-model',
+        effort: 'low',
+        retries: 1,
+        cooldownMs: 180000,
+        routes: [
+          { displayName: 'Primary CLI', model: 'primary-cli-model', effort: 'low' },
+          { displayName: 'Fallback CLI', model: 'fallback-cli-model', effort: 'low' },
+        ],
+      },
+      api: {
+        displayName: 'Fallback API',
+        model: 'fallback-api-model',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        cooldownMs: 180000,
+      },
+    },
+  };
+
+  const calls = [];
+  let fallbackDown = false;
+  const poller = new Poller({
+    cfg,
+    qq: null,
+    store: null,
+    logger: captureLogger(),
+    request: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      calls.push(`api:${body.model}`);
+      const isPromo = body.messages[0].content.includes('PROMO');
+      return { status: 200, data: { choices: [{ message: { content: isPromo ? 'OK' : '来自 API 的译文' } }] } };
+    },
+    runCli: async (prompt, cliCfg) => {
+      calls.push(`cli:${cliCfg.model}`);
+      if (cliCfg.model === 'primary-cli-model') {
+        throw new Error(
+          'Agent CLI 退出码 3：error: Third-party quota reached. Please switch to Gemini models. Resets in 78h56m15s. AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED"}',
+        );
+      }
+      if (cliCfg.model === 'fallback-cli-model') {
+        if (fallbackDown) throw new Error('Agent CLI 调用超时（60s）');
+        return prompt.includes('PROMO') ? 'PROMO' : '来自备模的译文';
+      }
+      throw new Error(`unexpected model: ${cliCfg.model}`);
+    },
+  });
+  poller.translateTweet = async () => 'X 译文';
+
+  // 1. 首条推文：主模型报 RESOURCE_EXHAUSTED（不浪费重试，仅调用 1 次）→ 立刻路由到备模
+  const tr1 = await poller.translateBody(cfg, 'テスト推文1', '201');
+  assert.deepEqual(tr1, { text: '来自备模的译文', by: 'Fallback CLI' });
+  assert.deepEqual(calls, ['cli:primary-cli-model', 'cli:fallback-cli-model']);
+
+  // 2. 紧接着的推广判定与第二条翻译：主模型处于独立冷却中被直接跳过，备模直接命中
+  const pr = await poller.checkPromo(cfg, '限时优惠码下单');
+  assert.equal(pr.promo, true);
+  const tr2 = await poller.translateBody(cfg, 'テスト推文2', '202');
+  assert.deepEqual(tr2, { text: '来自备模的译文', by: 'Fallback CLI' });
+  assert.deepEqual(calls, [
+    'cli:primary-cli-model',
+    'cli:fallback-cli-model',
+    'cli:fallback-cli-model',
+    'cli:fallback-cli-model',
+  ]);
+
+  // 3. 若备模随后也不可用，则继续自动路由到大模型 API
+  fallbackDown = true;
+  const tr3 = await poller.translateBody(cfg, 'テスト推文3', '203');
+  assert.deepEqual(tr3, { text: '来自 API 的译文', by: 'Fallback API' });
+});
+
+test('LLM API 多模型路由与跨通道路由：主 API 报错自动切备用 API，并支持跨通道混排', async () => {
+  // 1. 纯 API 多模型路由：模型 A 返回 429 → 立即切到另一供应商的模型 B，且只冷却模型 A
+  const apiRouteCfg = {
+    ...baseConfig(),
+    translate: {
+      provider: 'api',
+      api: {
+        baseUrl: 'https://api1.example.com/v1',
+        apiKey: 'sk-1',
+        cooldownMs: 180000,
+        routes: [
+          { displayName: '主API', model: 'model-a' },
+          { displayName: '备API', model: 'model-b', baseUrl: 'https://api2.example.com/v1', apiKey: 'sk-2' },
+        ],
+      },
+    },
+  };
+  const apiHits = [];
+  const poller = new Poller({
+    cfg: apiRouteCfg,
+    qq: null,
+    store: null,
+    logger: captureLogger(),
+    request: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      apiHits.push(`${url}#${body.model}#${opts.headers.authorization}`);
+      if (body.model === 'model-a') {
+        return { status: 429, data: { error: { message: 'rate limit exceeded' } } };
+      }
+      const isPromo = body.messages[0].content.includes('PROMO');
+      return { status: 200, data: { choices: [{ message: { content: isPromo ? 'OK' : '备API译文' } }] } };
+    },
+  });
+  poller.translateTweet = async () => 'X 译文';
+
+  const r1 = await poller.translateBody(apiRouteCfg, 'hello', '301');
+  assert.deepEqual(r1, { text: '备API译文', by: '备API' });
+  // 第二次调用应跳过已冷却的 model-a，直达 model-b
+  const r2 = await poller.checkPromo(apiRouteCfg, '普通分享');
+  assert.equal(r2.promo, false);
+  assert.deepEqual(apiHits, [
+    'https://api1.example.com/v1/chat/completions#model-a#Bearer sk-1',
+    'https://api2.example.com/v1/chat/completions#model-b#Bearer sk-2',
+    'https://api2.example.com/v1/chat/completions#model-b#Bearer sk-2',
+  ]);
+
+  // 2. 跨通道混排 translate.routes：CLI A → API B → CLI C
+  const crossCfg = {
+    ...baseConfig(),
+    translate: {
+      provider: 'auto',
+      routes: [
+        { type: 'cli', displayName: 'CLIA', model: 'cli-a', retries: 0 },
+        { type: 'api', displayName: 'APIB', model: 'api-b' },
+        { type: 'cli', displayName: 'CLIC', model: 'cli-c', retries: 0 },
+      ],
+      cli: { preset: 'agy', command: 'agy', cooldownMs: 180000 },
+      api: { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-x', cooldownMs: 180000 },
+    },
+  };
+  const trace = [];
+  const crossPoller = new Poller({
+    cfg: crossCfg,
+    qq: null,
+    store: null,
+    logger: captureLogger(),
+    runCli: async (_prompt, cliCfg) => {
+      trace.push(`cli:${cliCfg.model}`);
+      if (cliCfg.model === 'cli-a') throw new Error('quota exceeded');
+      return '来自 CLIC 的译文';
+    },
+    request: async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      trace.push(`api:${body.model}`);
+      return { status: 503, data: { error: { message: 'service unavailable' } } };
+    },
+  });
+  const r3 = await crossPoller.translateBody(crossCfg, 'hello', '302');
+  assert.deepEqual(r3, { text: '来自 CLIC 的译文', by: 'CLIC' });
+  assert.deepEqual(trace, ['cli:cli-a', 'api:api-b', 'cli:cli-c']);
+
+  // 3. 边界：同模型仅 useProxy 不同不应被误去重；hasApiConfig 兼容未归一化的子路由继承；500ms 不应误判为 500 分钟
+  const proxyDiffConf = translateConfig({
+    translate: {
+      provider: 'cli',
+      cli: {
+        preset: 'agy',
+        routes: [
+          { model: 'same-m', useProxy: true },
+          { model: 'same-m', useProxy: false },
+        ],
+      },
+    },
+  });
+  assert.equal(proxyDiffConf.routes.length, 2, '仅 useProxy 不同的两条 CLI 路由不应被误去重');
+  assert.equal(
+    hasApiConfig({ baseUrl: 'https://api.example.com/v1', apiKey: 'sk-1', routes: [{ model: 'm-sub' }] }),
+    true,
+    '原始配置中子路由继承父级 baseUrl/apiKey 时 hasApiConfig 应返回 true',
+  );
+  assert.equal(parseQuotaResetMs('Resets in 500ms'), 0, '500ms 不应误判为 500 分钟');
+  assert.equal(parseQuotaResetMs('Resets in 2 hours 30 minutes'), (2 * 60 + 30) * 60_000);
 });

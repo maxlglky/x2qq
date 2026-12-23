@@ -52,6 +52,7 @@
   },
   "translate": {
     "provider": "x",
+    "routes": [],
     "cli": {
       "displayName": "",
       "preset": "agy",
@@ -64,14 +65,18 @@
       "retries": 1,
       "cooldownMs": 180000,
       "useProxy": true,
-      "proxy": ""
+      "proxy": "",
+      "routes": []
     },
     "api": {
       "displayName": "",
       "model": "",
       "baseUrl": "",
       "apiKey": "",
-      "timeoutMs": 30000
+      "timeoutMs": 30000,
+      "retries": 0,
+      "cooldownMs": 180000,
+      "routes": []
     }
   },
   "commands": {

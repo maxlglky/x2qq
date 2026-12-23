@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +8,8 @@ import { sleep } from './util.js';
 
 /**
  * 推文翻译与推广判定：支持 Agent CLI（如 agy / claude / codex / gemini / custom）
- * 以及 OpenAI 兼容的 /chat/completions API。
- * 配置不全或调用失败会直接抛错，由上层按「Agent CLI → 大模型 API → X 自动翻译」依次降级。
+ * 与 OpenAI 兼容的 /chat/completions API，并支持按路由表在多个模型与通道间自动切换。
+ * 单个路由配置不全或调用失败会直接抛错，由上层按路由顺序依次降级，最终回退到 X 自动翻译。
  */
 const SYSTEM_PROMPT = [
   '你是推文翻译器。把用户给出的推文翻译成简体中文。',
@@ -23,6 +24,8 @@ const SYSTEM_PROMPT = [
 
 const CLI_PRESETS = new Set(['agy', 'claude', 'codex', 'gemini', 'custom']);
 const CLI_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
+const DEFAULT_COOLDOWN_MS = 180000;
+const QUOTA_COOLDOWN_CAP_MS = 30 * 60_000;
 
 function normalizeCliPreset(preset) {
   const p = String(preset || 'agy')
@@ -43,52 +46,329 @@ function normalizeCliOutputFormat(fmt, preset) {
   return preset === 'agy' || preset === 'claude' ? 'json' : 'text';
 }
 
-/** 读取翻译配置（支持 cli / api / x，缺省一律走 X 翻译）。 */
-export function translateConfig(cfg = {}) {
-  const t = cfg.translate || {};
-  const api = t.api || {};
-  const cli = t.cli || {};
+function parseNonNegInt(raw, fallback, max = Infinity) {
+  if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(n, max);
+}
+
+function parsePositiveNumber(raw, fallback) {
+  if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function keyFingerprint(secret) {
+  const s = String(secret || '');
+  if (!s) return 'nokey';
+  return createHash('sha256').update(s).digest('hex').slice(0, 8);
+}
+
+function normalizeBaseCli(cli = {}) {
   const preset = normalizeCliPreset(cli.preset);
-  const provider = t.provider === 'cli' ? 'cli' : t.provider === 'api' ? 'api' : 'x';
-  const rawCooldown = cli.cooldownMs;
-  const parsedCooldown =
-    rawCooldown === '' || rawCooldown === null || rawCooldown === undefined || typeof rawCooldown === 'boolean'
-      ? NaN
-      : Number(rawCooldown);
-  const rawRetries = cli.retries;
-  const parsedRetries =
-    rawRetries === '' || rawRetries === null || rawRetries === undefined || typeof rawRetries === 'boolean'
-      ? NaN
-      : Math.floor(Number(rawRetries));
   return {
-    provider,
-    cli: {
-      displayName: String(cli.displayName || '').trim(),
-      preset,
-      command: String(cli.command || defaultCliCommand(preset)).trim(),
-      model: String(cli.model || '').trim(),
-      effort: String(cli.effort || '').trim(),
-      args: Array.isArray(cli.args) ? cli.args.map((a) => String(a)) : [],
-      outputFormat: normalizeCliOutputFormat(cli.outputFormat, preset),
-      timeoutMs: Number(cli.timeoutMs) > 0 ? Number(cli.timeoutMs) : 60000,
-      retries: Number.isFinite(parsedRetries) && parsedRetries >= 0 ? Math.min(parsedRetries, 3) : 1,
-      cooldownMs: Number.isFinite(parsedCooldown) && parsedCooldown >= 0 ? parsedCooldown : 180000,
-      useProxy: cli.useProxy !== false,
-      proxy: String(cli.proxy || '').trim(),
-    },
-    api: {
-      displayName: String(api.displayName || '').trim(),
-      model: String(api.model || '').trim(),
-      baseUrl: String(api.baseUrl || '').trim(),
-      apiKey: String(api.apiKey || '').trim(),
-      timeoutMs: Number(api.timeoutMs) > 0 ? Number(api.timeoutMs) : 30000,
-    },
+    displayName: String(cli.displayName || '').trim(),
+    preset,
+    command: String(cli.command || defaultCliCommand(preset)).trim(),
+    model: String(cli.model || '').trim(),
+    effort: String(cli.effort || '').trim(),
+    args: Array.isArray(cli.args) ? cli.args.map((a) => String(a)) : [],
+    outputFormat: normalizeCliOutputFormat(cli.outputFormat, preset),
+    timeoutMs: parsePositiveNumber(cli.timeoutMs, 60000),
+    retries: parseNonNegInt(cli.retries, 1, 3),
+    cooldownMs: parseNonNegInt(cli.cooldownMs, DEFAULT_COOLDOWN_MS),
+    useProxy: cli.useProxy !== false,
+    proxy: String(cli.proxy || '').trim(),
   };
 }
 
-/** 判断大模型 API 是否已配齐（用于 Agent CLI 失败时决定能否降级到 API）。 */
+function normalizeBaseApi(api = {}) {
+  return {
+    displayName: String(api.displayName || '').trim(),
+    model: String(api.model || '').trim(),
+    baseUrl: String(api.baseUrl || '').trim(),
+    apiKey: String(api.apiKey || '').trim(),
+    timeoutMs: parsePositiveNumber(api.timeoutMs, 30000),
+    retries: parseNonNegInt(api.retries, 0, 3),
+    cooldownMs: parseNonNegInt(api.cooldownMs, DEFAULT_COOLDOWN_MS),
+  };
+}
+
+function normalizeCliRoute(item, base) {
+  if (item && item.enabled === false) return null;
+  const raw = item && typeof item === 'object' ? item : {};
+  const hasPreset = raw.preset !== undefined && String(raw.preset).trim() !== '';
+  const preset = hasPreset ? normalizeCliPreset(raw.preset) : base.preset;
+  const presetChanged = preset !== base.preset;
+
+  const hasCommand = raw.command !== undefined && String(raw.command).trim() !== '';
+  const command = hasCommand
+    ? String(raw.command).trim()
+    : presetChanged
+      ? defaultCliCommand(preset)
+      : base.command;
+
+  const hasOutputFormat = raw.outputFormat !== undefined && String(raw.outputFormat).trim() !== '';
+  const outputFormat = hasOutputFormat
+    ? normalizeCliOutputFormat(raw.outputFormat, preset)
+    : presetChanged
+      ? normalizeCliOutputFormat('', preset)
+      : base.outputFormat;
+
+  const hasModel = raw.model !== undefined;
+  const model = hasModel ? String(raw.model || '').trim() : base.model;
+  const modelChanged = hasModel && model !== base.model;
+
+  // 子路由换了 model 或 preset 且未显式写 displayName 时，不沿用父级旧显示名，避免页脚张冠李戴
+  const displayName =
+    raw.displayName !== undefined
+      ? String(raw.displayName || '').trim()
+      : modelChanged || presetChanged
+        ? ''
+        : base.displayName;
+
+  const effort = raw.effort !== undefined ? String(raw.effort || '').trim() : base.effort;
+  const args = Array.isArray(raw.args)
+    ? raw.args.map((a) => String(a))
+    : presetChanged
+      ? []
+      : [...base.args];
+  const timeoutMs =
+    raw.timeoutMs !== undefined ? parsePositiveNumber(raw.timeoutMs, base.timeoutMs) : base.timeoutMs;
+  const retries = raw.retries !== undefined ? parseNonNegInt(raw.retries, base.retries, 3) : base.retries;
+  const cooldownMs =
+    raw.cooldownMs !== undefined ? parseNonNegInt(raw.cooldownMs, base.cooldownMs) : base.cooldownMs;
+  const useProxy = raw.useProxy !== undefined ? raw.useProxy !== false : base.useProxy;
+  const proxy = raw.proxy !== undefined ? String(raw.proxy || '').trim() : base.proxy;
+
+  const label = displayName || model || command || 'Agent CLI';
+  const key = `cli:${preset}:${command}:${model}:${effort}:${useProxy ? '1' : '0'}:${proxy}:${args.join('\u0000')}`;
+  return {
+    type: 'cli',
+    key,
+    label,
+    displayName,
+    preset,
+    command,
+    model,
+    effort,
+    args,
+    outputFormat,
+    timeoutMs,
+    retries,
+    cooldownMs,
+    useProxy,
+    proxy,
+  };
+}
+
+function normalizeApiRoute(item, base) {
+  if (item && item.enabled === false) return null;
+  const raw = item && typeof item === 'object' ? item : {};
+  const hasModel = raw.model !== undefined;
+  const model = hasModel ? String(raw.model || '').trim() : base.model;
+  const hasBaseUrl = raw.baseUrl !== undefined;
+  const baseUrl = hasBaseUrl ? String(raw.baseUrl || '').trim() : base.baseUrl;
+  const apiKey = raw.apiKey !== undefined ? String(raw.apiKey || '').trim() : base.apiKey;
+  const endpointChanged = (hasModel && model !== base.model) || (hasBaseUrl && baseUrl !== base.baseUrl);
+
+  const displayName =
+    raw.displayName !== undefined
+      ? String(raw.displayName || '').trim()
+      : endpointChanged
+        ? ''
+        : base.displayName;
+
+  const timeoutMs =
+    raw.timeoutMs !== undefined ? parsePositiveNumber(raw.timeoutMs, base.timeoutMs) : base.timeoutMs;
+  const retries = raw.retries !== undefined ? parseNonNegInt(raw.retries, base.retries, 3) : base.retries;
+  const cooldownMs =
+    raw.cooldownMs !== undefined ? parseNonNegInt(raw.cooldownMs, base.cooldownMs) : base.cooldownMs;
+
+  const label = displayName || model || 'AI';
+  const key = `api:${baseUrl.replace(/\/+$/, '')}:${model}:${keyFingerprint(apiKey)}`;
+  return {
+    type: 'api',
+    key,
+    label,
+    displayName,
+    model,
+    baseUrl,
+    apiKey,
+    timeoutMs,
+    retries,
+    cooldownMs,
+  };
+}
+
+function inferTopRouteType(item, fallbackProvider) {
+  const explicit = String(item?.type || item?.provider || '')
+    .trim()
+    .toLowerCase();
+  if (explicit === 'cli' || explicit === 'api') return explicit;
+  const looksCli = Boolean(item?.preset || item?.command || item?.effort || item?.outputFormat);
+  const looksApi = Boolean(item?.baseUrl || item?.apiKey);
+  if (looksApi && !looksCli) return 'api';
+  if (looksCli && !looksApi) return 'cli';
+  return fallbackProvider === 'api' ? 'api' : 'cli';
+}
+
+function dedupeRoutes(list) {
+  const seen = new Set();
+  const out = [];
+  for (const r of list) {
+    if (!r || seen.has(r.key)) continue;
+    seen.add(r.key);
+    out.push(r);
+  }
+  return out;
+}
+
+/** 判断大模型 API（或其子路由表）是否至少配齐了一条可用通道。 */
 export function hasApiConfig(apiCfg = {}) {
-  return Boolean(apiCfg?.baseUrl && apiCfg?.apiKey && apiCfg?.model);
+  if (apiCfg?.baseUrl && apiCfg?.apiKey && apiCfg?.model) return true;
+  if (Array.isArray(apiCfg?.routes)) {
+    return apiCfg.routes.some((r) => {
+      if (!r || r.enabled === false) return false;
+      const baseUrl = r.baseUrl !== undefined ? r.baseUrl : apiCfg.baseUrl;
+      const apiKey = r.apiKey !== undefined ? r.apiKey : apiCfg.apiKey;
+      const model = r.model !== undefined ? r.model : apiCfg.model;
+      return Boolean(baseUrl && apiKey && model);
+    });
+  }
+  return false;
+}
+
+/**
+ * 读取翻译与模型路由配置（支持 cli / api / auto / x，缺省一律走 X 翻译）。
+ *
+ * 路由解析优先级：
+ * 1. provider = 'x'：不走任何 CLI/API，直接使用 X 自动翻译。
+ * 2. 配置了顶层 translate.routes（且 provider !== 'x'）：按该跨通道路由表依次尝试，
+ *    其中 type='cli' 继承 translate.cli 默认项，type='api' 继承 translate.api 默认项。
+ * 3. provider = 'cli'：依次尝试 translate.cli（支持 cli.routes 多模型路由）→ translate.api（支持 api.routes）→ X。
+ * 4. provider = 'api'：依次尝试 translate.api（支持 api.routes 多模型路由）→ X。
+ */
+export function translateConfig(cfg = {}) {
+  const t = cfg.translate || {};
+  const rawCli = t.cli || {};
+  const rawApi = t.api || {};
+  const baseCli = normalizeBaseCli(rawCli);
+  const baseApi = normalizeBaseApi(rawApi);
+
+  const rawProvider = String(t.provider || '')
+    .trim()
+    .toLowerCase();
+  const hasTopRoutes = Array.isArray(t.routes) && t.routes.length > 0;
+  let provider = 'x';
+  if (rawProvider === 'x') provider = 'x';
+  else if (rawProvider === 'cli' || rawProvider === 'api' || rawProvider === 'auto') provider = rawProvider;
+  else if (hasTopRoutes) provider = 'auto';
+
+  const cliRoutes =
+    Array.isArray(rawCli.routes) && rawCli.routes.length > 0
+      ? dedupeRoutes(rawCli.routes.map((item) => normalizeCliRoute(item, baseCli)).filter(Boolean))
+      : rawCli.enabled === false
+        ? []
+        : [normalizeCliRoute(null, baseCli)].filter(Boolean);
+
+  const apiRoutes =
+    Array.isArray(rawApi.routes) && rawApi.routes.length > 0
+      ? dedupeRoutes(
+          rawApi.routes
+            .map((item) => normalizeApiRoute(item, baseApi))
+            .filter((r) => r && hasApiConfig(r)),
+        )
+      : rawApi.enabled !== false && hasApiConfig(baseApi)
+        ? [normalizeApiRoute(null, baseApi)]
+        : [];
+
+  let routes = [];
+  if (provider === 'x') {
+    routes = [];
+  } else if (hasTopRoutes) {
+    const resolved = [];
+    for (const item of t.routes) {
+      if (!item || typeof item !== 'object' || item.enabled === false) continue;
+      const type = inferTopRouteType(item, provider);
+      if (type === 'cli') {
+        const r = normalizeCliRoute(item, baseCli);
+        if (r) resolved.push(r);
+      } else {
+        const r = normalizeApiRoute(item, baseApi);
+        if (r && hasApiConfig(r)) resolved.push(r);
+      }
+    }
+    routes = dedupeRoutes(resolved);
+  } else if (provider === 'api') {
+    routes = apiRoutes;
+  } else {
+    // provider === 'cli' 或 'auto'（未配顶层 routes）：先走 CLI 路由表，再走 API 路由表
+    routes = dedupeRoutes([...cliRoutes, ...apiRoutes]);
+  }
+
+  return {
+    provider,
+    cli: {
+      ...baseCli,
+      routes: cliRoutes,
+    },
+    api: {
+      ...baseApi,
+      routes: apiRoutes,
+    },
+    routes,
+  };
+}
+
+/** 日志里的路由短标签，例如「Agent CLI · 主力模型」「大模型 API · 备用模型」。 */
+export function routeTag(route) {
+  if (!route) return '未知路由';
+  const kind = route.type === 'cli' ? 'Agent CLI' : '大模型 API';
+  return `${kind} · ${route.label || route.model || route.command || 'AI'}`;
+}
+
+/** 用于启动提示与 /翻译 开 回复的人类可读路由链描述。 */
+export function formatRouteChain(conf = {}) {
+  if (!conf || conf.provider === 'x') return 'X 自带的中文翻译';
+  const list = Array.isArray(conf.routes) ? conf.routes : [];
+  if (!list.length) return 'X 自动翻译（未配齐可用模型路由）';
+  return `${list.map((r) => r.label).join(' → ')} → X 自动翻译`;
+}
+
+/**
+ * 从配额耗尽错误信息里解析冷却重置时间（例如 agy 返回的 `Resets in 78h56m15s`）。
+ * 解析不到返回 0。
+ */
+export function parseQuotaResetMs(err) {
+  const msg = String(err?.message || err || '');
+  const m = msg.match(
+    /resets?\s+in\s+(?:(\d+)\s*(?:days?|d(?![a-z])))?\s*(?:(\d+)\s*(?:hours?|hrs?|h(?![a-z])))?\s*(?:(\d+)\s*(?:minutes?|mins?|m(?![a-z])))?\s*(?:(\d+)\s*(?:seconds?|secs?|s(?![a-z])))?/i,
+  );
+  if (!m) return 0;
+  const days = Number(m[1] || 0);
+  const hours = Number(m[2] || 0);
+  const mins = Number(m[3] || 0);
+  const secs = Number(m[4] || 0);
+  const totalSec = ((days * 24 + hours) * 60 + mins) * 60 + secs;
+  return totalSec > 0 ? totalSec * 1000 : 0;
+}
+
+/**
+ * 计算单条路由失败后的冷却时长：
+ * - 显式配了 cooldownMs = 0 时关闭冷却；
+ * - 错误带配额重置提示（如 Resets in 78h...）时适当拉长冷却，但上限封顶 30 分钟，
+ *   既避免高频反复撞墙，也能在升级配额或提前恢复时自动切回主力模型。
+ */
+export function computeRouteCooldownMs(route, err) {
+  const base = Number(route?.cooldownMs ?? DEFAULT_COOLDOWN_MS);
+  if (!Number.isFinite(base) || base <= 0) return 0;
+  const resetMs = parseQuotaResetMs(err);
+  if (resetMs > 0) {
+    return Math.max(base, Math.min(resetMs, QUOTA_COOLDOWN_CAP_MS));
+  }
+  return base;
 }
 
 /** 把接口/CLI 返回的内容去掉多余包裹（有些模型会套 ``` 或加「译文：」前缀）。 */
@@ -411,10 +691,19 @@ export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) 
   });
 }
 
-/** 这类错误是确定性配置/环境问题，重试没有意义。 */
+/** 确定性配置/环境错误或配额耗尽、模型不可用，重试没有意义，应立即切换下一条路由。 */
+const NON_RETRYABLE_CLI_RE =
+  /找不到 Agent CLI 命令|Agent CLI 配置不全|不支持的 Agent CLI 预设|RESOURCE_EXHAUSTED|Third-party quota|quota\s*(?:reached|exceeded|limit)|model\s*(?:not found|unavailable|does not exist)|unknown model|invalid model/i;
+
 function isNonRetryableCliError(err) {
-  const msg = String(err?.message || '');
-  return /找不到 Agent CLI 命令|Agent CLI 配置不全|不支持的 Agent CLI 预设/.test(msg);
+  return NON_RETRYABLE_CLI_RE.test(String(err?.message || ''));
+}
+
+const NON_RETRYABLE_API_RE =
+  /配置不全|需要大模型配置|HTTP 40[0134]|HTTP 429|RESOURCE_EXHAUSTED|quota|insufficient_quota|invalid_api_key|model_not_found/i;
+
+function isNonRetryableApiError(err) {
+  return NON_RETRYABLE_API_RE.test(String(err?.message || ''));
 }
 
 /** 带有限次自动重试的 Agent CLI 调用（用于吸收代理 TLS 握手抖动导致的静默认证瞬断）。 */
@@ -423,12 +712,8 @@ async function invokeCliWithRetry(
   cliCfg = {},
   { runCli = execAgentCli, netProxy = '', logger, retryDelayMs = 1000 } = {},
 ) {
-  const rawRetries = cliCfg.retries;
-  const parsed =
-    rawRetries === '' || rawRetries === null || rawRetries === undefined || typeof rawRetries === 'boolean'
-      ? NaN
-      : Math.floor(Number(rawRetries));
-  const retries = Number.isFinite(parsed) && parsed >= 0 ? Math.min(parsed, 3) : 1;
+  const retries = parseNonNegInt(cliCfg.retries, 1, 3);
+  const label = cliCfg.label || cliCfg.displayName || cliCfg.model || cliCfg.command || 'Agent CLI';
 
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -438,7 +723,28 @@ async function invokeCliWithRetry(
       lastErr = err;
       if (attempt >= retries || isNonRetryableCliError(err)) throw err;
       logger?.warn?.(
-        `Agent CLI 调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
+        `Agent CLI（${label}）调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
+      );
+      if (retryDelayMs > 0) await sleep(retryDelayMs);
+    }
+  }
+  throw lastErr;
+}
+
+/** 带可选自动重试的 API 调用（默认 retries=0 不重试，开启后仅对瞬态故障重试）。 */
+async function invokeApiWithRetry(fn, apiCfg = {}, { logger, retryDelayMs = 1000 } = {}) {
+  const retries = parseNonNegInt(apiCfg.retries, 0, 3);
+  const label = apiCfg.label || apiCfg.displayName || apiCfg.model || 'AI';
+
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= retries || isNonRetryableApiError(err)) throw err;
+      logger?.warn?.(
+        `大模型 API（${label}）调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
       );
       if (retryDelayMs > 0) await sleep(retryDelayMs);
     }
@@ -461,7 +767,8 @@ export async function translateWithCli(
   const raw = await invokeCliWithRetry(prompt, cliCfg, { runCli, netProxy, logger, retryDelayMs });
   const out = cleanTranslation(raw);
   if (!out) throw new Error('Agent CLI 没有返回译文');
-  logger?.debug?.(`Agent CLI 翻译完成：${source.length} 字 → ${out.length} 字`);
+  const label = cliCfg.label || cliCfg.displayName || cliCfg.model || cliCfg.command || 'Agent CLI';
+  logger?.debug?.(`Agent CLI（${label}）翻译完成：${source.length} 字 → ${out.length} 字`);
   return out;
 }
 
@@ -469,7 +776,11 @@ export async function translateWithCli(
  * 调用大模型翻译一段文本。
  * @returns {Promise<string>} 译文；配置缺失、网络或接口报错时抛错
  */
-export async function translateWithApi(text, apiCfg = {}, { request = requestJson, logger } = {}) {
+export async function translateWithApi(
+  text,
+  apiCfg = {},
+  { request = requestJson, logger, retryDelayMs = 1000 } = {},
+) {
   const source = String(text || '').trim();
   if (!source) return '';
   const { baseUrl, apiKey, model, timeoutMs } = apiCfg;
@@ -478,45 +789,54 @@ export async function translateWithApi(text, apiCfg = {}, { request = requestJso
   }
 
   const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-  const res = await request(url, {
-    method: 'POST',
-    timeoutMs,
-    maxBytes: 2 * 1024 * 1024,
-    headers: {
-      authorization: `Bearer ${apiKey}`,
-      'content-type': 'application/json',
-      accept: 'application/json',
+  const out = await invokeApiWithRetry(
+    async () => {
+      const res = await request(url, {
+        method: 'POST',
+        timeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.2,
+          stream: false,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: source },
+          ],
+        }),
+      });
+
+      // request 可能来自 http.request（原始响应）或 http.requestJson（已解析 data）
+      let data = res.data;
+      if (data === undefined && res.text) {
+        try {
+          data = JSON.parse(res.text);
+        } catch {
+          throw new Error(`翻译接口返回的不是 JSON (HTTP ${res.status}): ${String(res.text).slice(0, 120)}`);
+        }
+      }
+
+      if (res.status < 200 || res.status >= 300) {
+        const detail = data?.error?.message || data?.message || `HTTP ${res.status}`;
+        throw new Error(`翻译接口返回错误 (HTTP ${res.status}): ${detail}`);
+      }
+
+      const content = data?.choices?.[0]?.message?.content;
+      const cleaned = cleanTranslation(content);
+      if (!cleaned) throw new Error('翻译接口没有返回内容');
+      return cleaned;
     },
-    body: JSON.stringify({
-      model,
-      temperature: 0.2,
-      stream: false,
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: source },
-      ],
-    }),
-  });
+    apiCfg,
+    { logger, retryDelayMs },
+  );
 
-  // request 可能来自 http.request（原始响应）或 http.requestJson（已解析 data）
-  let data = res.data;
-  if (data === undefined && res.text) {
-    try {
-      data = JSON.parse(res.text);
-    } catch {
-      throw new Error(`翻译接口返回的不是 JSON (HTTP ${res.status}): ${String(res.text).slice(0, 120)}`);
-    }
-  }
-
-  if (res.status < 200 || res.status >= 300) {
-    const detail = data?.error?.message || data?.message || `HTTP ${res.status}`;
-    throw new Error(`翻译接口返回错误: ${detail}`);
-  }
-
-  const content = data?.choices?.[0]?.message?.content;
-  const out = cleanTranslation(content);
-  if (!out) throw new Error('翻译接口没有返回内容');
-  logger?.debug?.(`大模型翻译完成：${source.length} 字 → ${out.length} 字`);
+  const label = apiCfg.label || apiCfg.displayName || apiCfg.model || 'AI';
+  logger?.debug?.(`大模型（${label}）翻译完成：${source.length} 字 → ${out.length} 字`);
   return out;
 }
 
@@ -560,7 +880,8 @@ export async function classifyPromoWithCli(
   const prompt = buildCliPrompt(PROMO_PROMPT, source.slice(0, 2000));
   const raw = await invokeCliWithRetry(prompt, cliCfg, { runCli, netProxy, logger, retryDelayMs });
   const result = parsePromoAnswer(raw);
-  logger?.debug?.(`Agent CLI 推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
+  const label = cliCfg.label || cliCfg.displayName || cliCfg.model || cliCfg.command || 'Agent CLI';
+  logger?.debug?.(`Agent CLI（${label}）推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
   return result;
 }
 
@@ -568,7 +889,11 @@ export async function classifyPromoWithCli(
  * 用大模型判断一条推文是不是推广内容。
  * @returns {Promise<{promo:boolean, answer:string}>} 无法判断时抛错，由上层决定如何处理
  */
-export async function classifyPromo(text, apiCfg = {}, { request = requestJson, logger } = {}) {
+export async function classifyPromo(
+  text,
+  apiCfg = {},
+  { request = requestJson, logger, retryDelayMs = 1000 } = {},
+) {
   const source = String(text || '').trim();
   if (!source) return { promo: false, answer: 'EMPTY' };
   const { baseUrl, apiKey, model, timeoutMs } = apiCfg;
@@ -577,42 +902,50 @@ export async function classifyPromo(text, apiCfg = {}, { request = requestJson, 
   }
 
   const url = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-  const res = await request(url, {
-    method: 'POST',
-    timeoutMs,
-    maxBytes: 1024 * 1024,
-    headers: {
-      authorization: `Bearer ${apiKey}`,
-      'content-type': 'application/json',
-      accept: 'application/json',
+  const result = await invokeApiWithRetry(
+    async () => {
+      const res = await request(url, {
+        method: 'POST',
+        timeoutMs,
+        maxBytes: 1024 * 1024,
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0,
+          stream: false,
+          messages: [
+            { role: 'system', content: PROMO_PROMPT },
+            { role: 'user', content: source.slice(0, 2000) },
+          ],
+        }),
+      });
+
+      let data = res.data;
+      if (data === undefined && res.text) {
+        try {
+          data = JSON.parse(res.text);
+        } catch {
+          throw new Error(`推广判定接口返回的不是 JSON (HTTP ${res.status})`);
+        }
+      }
+      if (res.status < 200 || res.status >= 300) {
+        const detail = data?.error?.message || data?.message || `HTTP ${res.status}`;
+        throw new Error(`推广判定接口返回错误 (HTTP ${res.status}): ${detail}`);
+      }
+
+      // 推理型模型可能把内容写进 reasoning_content；content 为空时用结尾那段兜底
+      const message = data?.choices?.[0]?.message || {};
+      return parsePromoAnswer(message.content, message.reasoning_content);
     },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      stream: false,
-      messages: [
-        { role: 'system', content: PROMO_PROMPT },
-        { role: 'user', content: source.slice(0, 2000) },
-      ],
-    }),
-  });
+    apiCfg,
+    { logger, retryDelayMs },
+  );
 
-  let data = res.data;
-  if (data === undefined && res.text) {
-    try {
-      data = JSON.parse(res.text);
-    } catch {
-      throw new Error(`推广判定接口返回的不是 JSON (HTTP ${res.status})`);
-    }
-  }
-  if (res.status < 200 || res.status >= 300) {
-    const detail = data?.error?.message || data?.message || `HTTP ${res.status}`;
-    throw new Error(`推广判定接口返回错误: ${detail}`);
-  }
-
-  // 推理型模型可能把内容写进 reasoning_content；content 为空时用结尾那段兜底
-  const message = data?.choices?.[0]?.message || {};
-  const result = parsePromoAnswer(message.content, message.reasoning_content);
-  logger?.debug?.(`推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
+  const label = apiCfg.label || apiCfg.displayName || apiCfg.model || 'AI';
+  logger?.debug?.(`大模型（${label}）推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
   return result;
 }

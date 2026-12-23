@@ -15,7 +15,8 @@ import { buildArkCard, formatTweet, formatTweetMarkdown } from './format.js';
 import {
   classifyPromo,
   classifyPromoWithCli,
-  hasApiConfig,
+  computeRouteCooldownMs,
+  routeTag,
   translateConfig,
   translateWithApi,
   translateWithCli,
@@ -43,8 +44,9 @@ export class Poller {
     this.photoTagCache = new Map();
     // 推文详情缓存：一轮里翻译、引用块、回复块会反复用到同一条推文
     this.detailCache = new Map();
-    // Agent CLI 短时熔断：超时或不可用后一段时间内直接走降级，避免反复卡死多段翻译
-    this.cliCooldownUntil = 0;
+    // 单条模型路由的独立短时熔断：某条路由配额耗尽、超时或不可用后只冷却该路由，
+    // 其它备用路由（如 agy 的备用模型或大模型 API）立即接手，不互相牵连。
+    this.routeCooldowns = new Map();
   }
 
   /** 带缓存的 fetchTweetDetail（10 分钟内复用，避免重复请求 fxtwitter）。 */
@@ -254,10 +256,10 @@ export class Poller {
   }
 
   /**
-   * 翻译一段正文，按配置依次尝试并自动降级：
-   * - provider = 'cli'：Agent CLI → 不可用降级大模型 API → 不可用降级 X 自动翻译
-   * - provider = 'api'：大模型 API → 不可用降级 X 自动翻译
-   * - provider = 'x'  ：直接使用 X 自动翻译
+   * 翻译一段正文，按模型路由表依次尝试并自动切换：
+   * - 支持单通道多模型路由（translate.cli.routes / translate.api.routes）
+   * - 支持跨通道自定义路由（translate.routes）
+   * - 全部路由不可用或冷却中时，自动回退到 X 自动翻译
    * @returns {Promise<{text: string, by: string}>} by = 显示在「由…翻译」里的名字
    */
   async translateBody(acfg, text, tweetId) {
@@ -265,54 +267,45 @@ export class Poller {
     const source = String(text || '').trim();
     const netProxy = acfg?.net?.proxy || this.cfg?.net?.proxy || '';
 
-    if (conf.provider === 'cli') {
-      const cliBy = conf.cli.displayName || conf.cli.model || conf.cli.command || 'Agent CLI';
-      const now = Date.now();
-      if (now < this.cliCooldownUntil) {
-        const leftSec = Math.ceil((this.cliCooldownUntil - now) / 1000);
-        this.logger.debug?.(`Agent CLI 冷却中（剩余 ${leftSec}s），跳过并直接降级`);
-      } else {
+    if (conf.provider !== 'x' && source) {
+      if (conf.routes.length === 0 && conf.provider === 'api') {
+        this.logger.warn('大模型翻译配置不全（需要 baseUrl / apiKey / model），回退到 X 自动翻译');
+      }
+      for (let i = 0; i < conf.routes.length; i += 1) {
+        const route = conf.routes[i];
+        const nextRoute = conf.routes[i + 1] || null;
+        const tag = routeTag(route);
+        const now = Date.now();
+        const until = this.routeCooldowns.get(route.key) || 0;
+        if (now < until) {
+          const leftSec = Math.ceil((until - now) / 1000);
+          const nextDesc = nextRoute ? `切换到 [${routeTag(nextRoute)}]` : '回退到 X 自动翻译';
+          this.logger.debug?.(`模型路由 [${tag}] 冷却中（剩余 ${leftSec}s），跳过并${nextDesc}`);
+          continue;
+        }
         try {
-          const out = await translateWithCli(source, conf.cli, {
-            runCli: this.runCli,
-            netProxy,
-            logger: this.logger,
-          });
+          const out =
+            route.type === 'cli'
+              ? await translateWithCli(source, route, {
+                  runCli: this.runCli,
+                  netProxy,
+                  logger: this.logger,
+                })
+              : await translateWithApi(source, route, {
+                  request: this.request,
+                  logger: this.logger,
+                });
           if (out) {
-            this.cliCooldownUntil = 0;
-            return { text: out, by: cliBy };
+            this.routeCooldowns.delete(route.key);
+            return { text: out, by: route.label };
           }
         } catch (err) {
-          if (conf.cli.cooldownMs > 0) this.cliCooldownUntil = Date.now() + conf.cli.cooldownMs;
-          if (hasApiConfig(conf.api)) {
-            this.logger.warn(`Agent CLI 翻译失败，降级到大模型 API：${err.message}`);
-          } else {
-            this.logger.warn(`Agent CLI 翻译失败，未配置大模型 API，降级到 X 自动翻译：${err.message}`);
-          }
+          const cdMs = computeRouteCooldownMs(route, err);
+          if (cdMs > 0) this.routeCooldowns.set(route.key, Date.now() + cdMs);
+          const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.round(cdMs / 1000)}s` : '';
+          const nextDesc = nextRoute ? `切换到 [${routeTag(nextRoute)}]` : '回退到 X 自动翻译';
+          this.logger.warn(`模型路由 [${tag}] 翻译失败，${nextDesc}${cdNote}：${err.message}`);
         }
-      }
-      if (hasApiConfig(conf.api)) {
-        const apiBy = conf.api.displayName || conf.api.model || 'AI';
-        try {
-          const out = await translateWithApi(source, conf.api, {
-            request: this.request,
-            logger: this.logger,
-          });
-          if (out) return { text: out, by: apiBy };
-        } catch (err) {
-          this.logger.warn(`大模型翻译失败，回退到 X 自动翻译：${err.message}`);
-        }
-      }
-    } else if (conf.provider === 'api') {
-      const by = conf.api.displayName || conf.api.model || 'AI';
-      try {
-        const out = await translateWithApi(source, conf.api, {
-          request: this.request,
-          logger: this.logger,
-        });
-        if (out) return { text: out, by };
-      } catch (err) {
-        this.logger.warn(`大模型翻译失败，回退到 X 自动翻译：${err.message}`);
       }
     }
 
@@ -1064,52 +1057,60 @@ export class Poller {
   }
 
   /**
-   * 判断一条推文是不是推广内容（复用翻译的 Agent CLI / 大模型 API 配置）。
-   * provider = 'cli' 时优先走 Agent CLI，失败降级大模型 API；
-   * 均不可用或判定失败时按「不是推广」处理，宁可多推也不误吞。
+   * 判断一条推文是不是推广内容（复用翻译的 Agent CLI / 大模型 API 路由表）。
+   * 按路由表顺序依次尝试；全部不可用、冷却中或判定失败时按「不是推广」处理，宁可多推也不误吞。
    */
   async checkPromo(acfg, text) {
     const conf = translateConfig(acfg);
-    if (conf.provider !== 'cli' && conf.provider !== 'api') return { promo: false, skipped: true };
+    if (conf.provider === 'x') return { promo: false, skipped: true };
     const source = String(text || '').trim();
     if (!source) return { promo: false };
+    if (conf.routes.length === 0) return { promo: false, skipped: true };
     const netProxy = acfg?.net?.proxy || this.cfg?.net?.proxy || '';
 
-    if (conf.provider === 'cli') {
+    let lastErr = null;
+    for (let i = 0; i < conf.routes.length; i += 1) {
+      const route = conf.routes[i];
+      const nextRoute = conf.routes[i + 1] || null;
+      const tag = routeTag(route);
       const now = Date.now();
-      if (now < this.cliCooldownUntil) {
-        const leftSec = Math.ceil((this.cliCooldownUntil - now) / 1000);
-        this.logger.debug?.(`Agent CLI 冷却中（剩余 ${leftSec}s），推广判定直接降级`);
-        if (!hasApiConfig(conf.api)) return { promo: false, skipped: true };
-      } else {
-        try {
-          const res = await classifyPromoWithCli(source, conf.cli, {
-            runCli: this.runCli,
-            netProxy,
-            logger: this.logger,
-          });
-          this.cliCooldownUntil = 0;
-          return res;
-        } catch (err) {
-          if (conf.cli.cooldownMs > 0) this.cliCooldownUntil = Date.now() + conf.cli.cooldownMs;
-          if (!hasApiConfig(conf.api)) {
-            this.logger.warn(`Agent CLI 推广判定失败（按非推广继续）：${err.message}`);
-            return { promo: false, error: err.message };
-          }
-          this.logger.warn(`Agent CLI 推广判定失败，降级到大模型 API：${err.message}`);
+      const until = this.routeCooldowns.get(route.key) || 0;
+      if (now < until) {
+        const leftSec = Math.ceil((until - now) / 1000);
+        const nextDesc = nextRoute ? `切换到 [${routeTag(nextRoute)}]` : '按非推广跳过';
+        this.logger.debug?.(`模型路由 [${tag}] 冷却中（剩余 ${leftSec}s），推广判定跳过并${nextDesc}`);
+        continue;
+      }
+      try {
+        const res =
+          route.type === 'cli'
+            ? await classifyPromoWithCli(source, route, {
+                runCli: this.runCli,
+                netProxy,
+                logger: this.logger,
+              })
+            : await classifyPromo(source, route, {
+                request: this.request,
+                logger: this.logger,
+              });
+        this.routeCooldowns.delete(route.key);
+        return res;
+      } catch (err) {
+        lastErr = err;
+        const cdMs = computeRouteCooldownMs(route, err);
+        if (cdMs > 0) this.routeCooldowns.set(route.key, Date.now() + cdMs);
+        const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.round(cdMs / 1000)}s` : '';
+        if (nextRoute) {
+          this.logger.warn(
+            `模型路由 [${tag}] 推广判定失败，切换到 [${routeTag(nextRoute)}]${cdNote}：${err.message}`,
+          );
+        } else {
+          this.logger.warn(`模型路由 [${tag}] 推广判定失败（按非推广继续${cdNote}）：${err.message}`);
         }
       }
     }
 
-    try {
-      return await classifyPromo(source, conf.api, {
-        request: this.request,
-        logger: this.logger,
-      });
-    } catch (err) {
-      this.logger.warn(`推广判定失败（按非推广继续）：${err.message}`);
-      return { promo: false, error: err.message };
-    }
+    return lastErr ? { promo: false, error: lastErr.message } : { promo: false, skipped: true };
   }
 
   /** 把某个账号当前源里的推文全部标记为已读（订阅时避免刷屏）。 */

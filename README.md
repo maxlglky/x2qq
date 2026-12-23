@@ -27,12 +27,12 @@
 | 外链卡片 | fanicon / TikTok 这类链接预览：发预览图 + `> 来自 fanicon.net` |
 | 视频 | 卡片里提示 `> 🎬 视频共 N 段`（超过 `maxVideos` 上限时提示 `仅转发前 M 段，见下 M 条消息`，近期已转发过时提示 `因 X 小时内已转发过此视频而不再重复发送，见上方聊天记录`），视频单独发消息（QQ 的 Markdown 放不下视频） |
 | 编辑标记 | X 蓝标账号编辑推文后生成的新版本，页脚时间前会标注 `编辑于`（如 `编辑于2026-10-28，20:06`），一眼区分初版与编辑版 |
-| 翻译 | 正文、引用、被回复原推都翻；用 X 自带翻译时标 `由X自动翻译`，接大模型时标 `由<模型名>翻译` |
+| 翻译 | 正文、引用、被回复原推都翻；用 X 自带翻译时标 `由X自动翻译`，接 Agent CLI / 大模型路由时按实际命中模型标 `由<模型名>翻译` |
 
 **工程上的几个特点**：
 
 - **零依赖**：只用 Node.js 内置模块，clone 下来直接跑，不需要 `npm install`
-- **默认零第三方服务**：用自己账号的 cookie 直连 X 拉推、X 自带翻译，不需要 RSS 服务或付费 API；想用大模型或本地 Agent CLI（如 `agy` / `claude` / `codex` / `gemini`）翻译与过滤推广时，按需配置即可
+- **默认零第三方服务**：用自己账号的 cookie 直连 X 拉推、X 自带翻译，不需要 RSS 服务或付费 API；想用大模型或本地 Agent CLI（如 `agy` / `claude` / `codex` / `gemini`）做翻译与推广过滤时，支持单通道多模型路由与跨通道故障切换，按需配置即可
 - **会听指令**：`/订阅`、`/退订`、`/最新`、`/转推 <推文id>`、`/翻译 开`、`/回复 关`、`/转贴 开` 都在聊天里完成
 - **群聊、私聊同一套逻辑**
 
@@ -305,7 +305,8 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `forward.markdownImage` | — | 老配置项，等价于 `imageMode: "inline"`；新配置直接用 `imageMode`，不需要它 |
 | `forward.perMinute` / `perDay` | `15` / `200` | 每个会话的发送频率限制 |
 | `forward.timeZone` | `Asia/Shanghai` | 卡片时间使用的时区 |
-| `translate.provider` | `x` | 翻译与推广判定走哪条路：`x` = X 自带翻译；`api` = 大模型 API（失败回退 `x`）；`cli` = 本地 Agent CLI（失败先降级 `api`，仍不可用再回退 `x`） |
+| `translate.provider` | `x` | 翻译与推广判定走哪条路：`x` = X 自带翻译；`api` = 大模型 API 路由表（失败回退 `x`）；`cli` = 本地 Agent CLI 路由表（全部失败再依次走 `api` 路由表，仍不可用回退 `x`）；`auto` = 按顶层 `translate.routes` 跨通道路由 |
+| `translate.routes` | `[]` | 可选的跨通道自定义模型路由表（每项写 `type: "cli" \| "api"` 及差异字段，分别继承 `translate.cli` / `translate.api` 默认项；非空且 `provider` 非 `x` 时按该顺序执行） |
 | `translate.cli.displayName` | — | Agent CLI 模型显示名，翻译后会标成 `由<显示名>翻译`（留空则依次回退 `model` / `command`） |
 | `translate.cli.preset` | `agy` | CLI 预设：`agy`（Antigravity CLI）/ `claude` / `codex` / `gemini` / `custom` |
 | `translate.cli.command` | 随 `preset` | 可执行命令名或完整路径（如 `agy`、`claude`），直接复用本机已登录账号 |
@@ -314,43 +315,82 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `translate.cli.args` | `[]` | 额外附加参数；`preset: "custom"` 时可用 `{{prompt}}` 占位（未写占位符则通过 stdin 传入） |
 | `translate.cli.outputFormat` | `json`（`agy`/`claude`）或 `text` | 输出解析格式：`json` 提取 `response` / `result` 字段，`text` 直接读 stdout |
 | `translate.cli.timeoutMs` | `60000` | 单次 CLI 调用超时（毫秒）；`json` 模式吐出完整结果即返回（不等退出清理），检测到交互式登录提示会立即中止降级 |
-| `translate.cli.retries` | `1` | 瞬断重试次数（如代理 TLS 握手抖动导致静默认证偶发失败时，间隔 1s 自动重试；找不到命令/缺配置不重试；`0` = 不重试，上限 `3`） |
-| `translate.cli.cooldownMs` | `180000` | CLI 失败或超时后的熔断冷却时长（毫秒，默认 3 分钟），冷却内直接降级避免连环卡顿；`0` = 不冷却 |
+| `translate.cli.retries` | `1` | 瞬断重试次数（如代理 TLS 握手抖动导致静默认证偶发失败时，间隔 1s 自动重试；配额耗尽、模型不可用、找不到命令不重试；`0` = 不重试，上限 `3`） |
+| `translate.cli.cooldownMs` | `180000` | 单条 CLI 路由失败后的独立冷却时长（毫秒，默认 3 分钟；若错误带配额重置倒计时会自动拉长至最多 30 分钟），只冷却故障路由，备用模型立即接管；`0` = 不冷却 |
 | `translate.cli.useProxy` | `true` | 是否自动把 `net.proxy` 注入子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` |
 | `translate.cli.proxy` | — | 单独为 CLI 指定代理（留空则按 `useProxy` 决定是否继承 `net.proxy`） |
+| `translate.cli.routes` | `[]` | Agent CLI 多模型路由表：数组内每项只需写与父级不同的字段（如 `displayName` / `model` / `effort` / `preset` / `enabled: false`），按顺序故障切换 |
 | `translate.api.displayName` | — | API 模型显示名，翻译后会标成 `由<显示名>翻译`（留空则回退 `model`） |
 | `translate.api.model` | — | 模型名（OpenAI 兼容接口的 `model` 字段） |
 | `translate.api.baseUrl` | — | OpenAI 兼容接口根地址，例如 `https://api.example.com/v1`（自动拼 `/chat/completions`） |
 | `translate.api.apiKey` | — | 接口密钥，`Authorization: Bearer <key>` |
 | `translate.api.timeoutMs` | `30000` | 单次 API 请求超时（毫秒） |
+| `translate.api.retries` | `0` | 单条 API 路由的瞬态故障重试次数（4xx/配额错误不重试；`0` = 不重试，上限 `3`） |
+| `translate.api.cooldownMs` | `180000` | 单条 API 路由失败后的独立冷却时长（毫秒，默认 3 分钟；`0` = 不冷却） |
+| `translate.api.routes` | `[]` | 大模型 API 多模型路由表：可切同端点不同模型，也可配不同 `baseUrl` / `apiKey` / `displayName` 按顺序自动故障切换 |
 | `accounts[]` | — | 账号列表，见下 |
 
-翻译与推广判定示例（以本地 Agent CLI 为主、OpenAI 兼容 API 为二级降级、X 自动翻译为最终兜底）：
+翻译与推广判定示例（支持 Agent CLI 与大模型 API 各自多模型路由，或用顶层 `translate.routes` 自由混排，最终由 X 自动翻译兜底）：
 
 ```jsonc
 "translate": {
-  "provider": "cli",                      // "cli" | "api" | "x"
+  "provider": "cli",                      // "cli" | "api" | "auto" | "x"
   "cli": {
-    "displayName": "示例模型",             // 卡片页脚显示：由示例模型翻译
     "preset": "agy",                      // agy / claude / codex / gemini / custom
     "command": "agy",                     // 可执行文件名或绝对路径
-    "model": "your-model-id",             // 可用 agy models 查看可用模型 ID
-    "effort": "medium",                   // low / medium / high / xhigh / max（留空不传）
-    "args": [],                           // 额外参数；custom 预设支持 {{prompt}} 占位
     "outputFormat": "json",               // json / text
     "timeoutMs": 60000,
-    "retries": 1,                         // 代理瞬断/静默认证偶发失败时自动重试次数
-    "cooldownMs": 180000,                 // 失败后冷却 3 分钟直接走降级，避免连环超时
+    "retries": 1,                         // 代理瞬断/静默认证偶发失败时自动重试（配额耗尽不重试）
+    "cooldownMs": 180000,                 // 单条路由独立冷却，不阻塞其它备用模型
     "useProxy": true,                     // 自动继承 net.proxy 到子进程环境变量
-    "proxy": ""                           // 留空则按 useProxy 决定
+    "proxy": "",                          // 留空则按 useProxy 决定
+    "routes": [
+      {
+        "displayName": "主力模型",         // 卡片页脚显示：由主力模型翻译
+        "model": "primary-cli-model",     // 可用 agy models 查看可用模型 ID
+        "effort": "low"
+      },
+      {
+        "displayName": "备用CLI模型",      // 主力模型配额用完或失败时自动路由到这里
+        "model": "fallback-cli-model",
+        "effort": "low"
+      }
+    ]
   },
   "api": {
-    "displayName": "备用模型",             // CLI 不可用时自动降级到这里
-    "model": "your-api-model",
     "baseUrl": "https://api.example.com/v1",
     "apiKey": "sk-xxxxxxxx",
-    "timeoutMs": 30000
+    "timeoutMs": 30000,
+    "retries": 0,
+    "cooldownMs": 180000,
+    "routes": [
+      {
+        "displayName": "备用API模型A",     // CLI 全部不可用时按顺序走 API 路由表
+        "model": "api-model-a"
+      },
+      {
+        "displayName": "备用API模型B",     // 支持覆盖 baseUrl / apiKey 切到另一家供应商
+        "model": "api-model-b",
+        "baseUrl": "https://api2.example.com/v1",
+        "apiKey": "sk-yyyyyyyy"
+      }
+    ]
   }
+}
+```
+
+如果需要在 Agent CLI 与大模型 API 之间交叉编排顺序（例如「CLI 模型 A → API 模型 B → CLI 模型 C → X 自动翻译」），可以直接配置顶层 `translate.routes`（并将 `provider` 设为 `"auto"` 或非 `"x"`）：
+
+```jsonc
+"translate": {
+  "provider": "auto",
+  "routes": [
+    { "type": "cli", "displayName": "主力CLI", "model": "cli-model-a", "effort": "low" },
+    { "type": "api", "displayName": "主力API", "model": "api-model-a" },
+    { "type": "cli", "displayName": "兜底CLI", "model": "cli-model-b", "effort": "low" }
+  ],
+  "cli": { "preset": "agy", "command": "agy", "timeoutMs": 60000, "cooldownMs": 180000 },
+  "api": { "baseUrl": "https://api.example.com/v1", "apiKey": "sk-xxxxxxxx", "timeoutMs": 30000 }
 }
 ```
 
@@ -398,7 +438,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `/最新 [账号]` | 发一条最新推文：不带参数取本会话已订阅账号里最新的一条；带账号（如 `/最新 xaccount1`）则取该账号最新，**不需要先订阅** |
 | `/转推 <推文id>` | 立刻把指定推文发出来（不看订阅、不看新旧）。id 就是链接里 `status/` 后面那串数字，也可以直接贴整条链接 |
 | `/翻译 开` / `/翻译 关` | 是否翻译正文（正文 / 引用 / 被回复原推一起翻）；具体用 X 还是大模型由配置决定 |
-| `/推广 开` / `/推广 关` | 是否转发推广内容。**关**掉后新推会先让 Agent CLI / 大模型判断「是不是推广」，是就不推（复用 `translate.cli` / `translate.api` 配置） |
+| `/推广 开` / `/推广 关` | 是否转发推广内容。**关**掉后新推会先按 Agent CLI / 大模型路由表判断「是不是推广」，是就不推（复用 `translate` 路由配置） |
 | `/回复 <账号> 开\|关` | 是否转发该账号的「回复」 |
 | `/回复 开\|关` | 一次切换**本会话所有已订阅账号**的「回复」转发 |
 | `/转贴 <账号> 开\|关` | 是否转发该账号的「转贴」 |
@@ -496,7 +536,7 @@ src/
 ├─ gateway.js   WebSocket 网关：群事件 + 私聊事件
 ├─ format.js    Markdown 卡片渲染（转推 / 回复 / 引用 / 人物标记 / 卡片来源 / 视频提示 / 翻译标记 / 长链接折叠）
 ├─ fx.js        FxTwitter 详情：引用、真实图片尺寸、视频多档
-├─ translate.js 翻译与推广判定：支持本地 Agent CLI、OpenAI 兼容 API 与三级降级
+├─ translate.js 翻译与推广判定：支持本地 Agent CLI、OpenAI 兼容 API、多模型路由与自动降级
 ├─ store.js     state.json：会话、已读、开关、健康状态
 ├─ http.js      请求封装（代理、超时、大小上限、瞬断自动重试）
 ├─ commands.js  指令关键词匹配、推文 id 解析
@@ -570,7 +610,7 @@ Gateway(WS)                    Poller                       QQ OpenAPI
 ### 测试与调试技巧
 
 ```bash
-node test/pipeline.test.js          # 43 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、翻译、端到端
+node test/pipeline.test.js          # 88 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、端到端
 node src/main.js once --dry-run     # 真跑一轮但只打印，改样式时最常用
 node src/main.js xprobe             # 只验证 X 侧
 ```
@@ -682,19 +722,21 @@ Markdown 会把这种「纯横线的一行」当分隔线，还会顺手把**上
 （标签在它眼里是 entity，不进翻译）。X 客户端里能翻，走的是另一套没开放的后端。
 默认（`translate.provider: "x"`）时标签保留原文；正文、引用、被回复原推都会翻。
 
-**翻译可以选谁来翻。** `translate.provider` 有三个值：
+**翻译可以选谁来翻，也支持多模型自动路由。** `translate.provider` 支持四个值：
 
 | 值 | 行为 |
 | --- | --- |
 | `x`（默认） | 用 X 自带的翻译接口，页脚标 `由X自动翻译` |
-| `api` | 调 OpenAI 兼容的 `/chat/completions`（DeepSeek、OpenAI、本地 vLLM 都行），页脚标 `由<模型显示名>翻译`；失败自动回退 `x` |
-| `cli` | 调用本机已登录的 Agent CLI（如 Antigravity 的 `agy`、`claude`、`codex`、`gemini` 或 `custom`），页脚标 `由<显示名>翻译`；失败自动降级到 `api`（若已配齐），仍不可用再回退到 `x` |
+| `api` | 按 `translate.api`（或其 `routes` 多模型路由表）依次调用 OpenAI 兼容 `/chat/completions`（DeepSeek、OpenAI、本地 vLLM 等），页脚按实际命中路由标 `由<模型显示名>翻译`；全部失败回退 `x` |
+| `cli` | 按 `translate.cli`（或其 `routes` 多模型路由表）依次调用本机已登录的 Agent CLI（`agy`、`claude`、`codex`、`gemini` 或 `custom`），页脚按实际命中路由标 `由<显示名>翻译`；CLI 路由全部失败再依次走 `translate.api` 路由表，仍不可用回退 `x` |
+| `auto` | 按顶层 `translate.routes` 跨通道自由混排（如 `CLI 模型 A → API 模型 B → CLI 模型 C`），全部不可用回退 `x` |
 
-`cli` / `api` 模式下：提示词要求保留 `@提及` / `#标签` / 链接 / emoji 不动，只翻译正文；`cli` 模式会在独立空临时目录中非交互执行并禁用斜杠命令与工具调用（防止推文内容注入或读取本地配置），同时默认继承 `net.proxy`。
-任何一级报错、超时、未登录、额度耗尽或返回空都会按 **`cli → api → x`** 自动降级，不会因为某个渠道挂了就不翻译。正文、引用推文、被回复的那条原推走同一条路径
-（原推正文要先单独取一次，有 10 分钟缓存，同一轮不会重复请求）。
+路由与容错细节：
+- `cli` / `api` 模式下提示词要求保留 `@提及` / `#标签` / 链接 / emoji 不动，只翻译正文；`cli` 模式在独立空临时目录中非交互执行并禁用斜杠命令与工具调用（防止推文内容注入或读取本地配置），默认继承 `net.proxy`。
+- **单路由独立冷却**：每条模型路由有独立的冷却计时（默认 3 分钟）；某条路由超时、限流或配额耗尽（如 `RESOURCE_EXHAUSTED` / `Third-party quota reached`）时**不再浪费重试**，只冷却该条路由并立刻切到下一条备用模型，不影响同通道其它模型。若报错自带 `Resets in ...` 重置倒计时，会自动拉长该路由冷却（上限封顶 30 分钟），配额恢复后自动切回主力模型。
+- 正文、引用推文、被回复的那条原推走同一套路由路径（原推正文要先单独取一次，有 10 分钟缓存，同一轮不会重复请求）；全部路由失败仍会自动回退到 X 自动翻译，不会因为单个模型挂了就不翻译。
 
-**推广内容可以过滤。** 会话发 `/推广 关` 后，每条新推在推送前会先让 Agent CLI / 大模型判断
+**推广内容可以过滤。** 会话发 `/推广 关` 后，每条新推在推送前会先按 Agent CLI / 大模型路由表判断
 「是不是推广」，是的话就不推给这个会话：
 
 | 情况 | 行为 |
@@ -702,10 +744,10 @@ Markdown 会把这种「纯横线的一行」当分隔线，还会顺手把**上
 | 默认（`/推广 开`） | 照常推，不做判定 |
 | `/推广 关` | 推之前先判定；判定为推广就不推给这个会话，其它没关的会话照推 |
 | 没人开过滤 | **完全不调模型**（这条推文在别的会话不需要判定，就不花钱） |
-| `provider = cli` 失败 | 自动降级到 `translate.api`（若已配齐）；仍不可用则按非推广继续 |
-| 没配模型 / 判定失败 | 按「不是推广」处理（fail-open），日志一条 `推广判定失败（按非推广继续）` |
+| 某条模型路由失败 / 冷却中 | 自动跳过并切换到路由表里的下一个备用模型（含 CLI 内备模与 API 备模）；全部失败则按非推广继续 |
+| 没配模型 / 判定失败 | 按「不是推广」处理（fail-open），日志记录失败原因并按非推广放行 |
 
-判定复用 `translate.cli` / `translate.api` 那套配置，提示词只让它回答 `PROMO` / `OK`：
+判定复用 `translate` 的完整路由配置（与翻译共享每条路由的独立冷却状态），提示词只让它回答 `PROMO` / `OK`：
 带货、优惠码、抽奖引流、商业合作算推广；出演/活动/发售情报、日常分享不算。
 **判定只看这条推文自己的正文**——引用的那条、被回复的那条原推都不参与，避免引用里是广告就误伤整条。
 只作用于自动推送，`/转推`、`/最新` 这类手动指令不受影响。
