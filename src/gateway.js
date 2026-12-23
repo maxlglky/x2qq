@@ -250,7 +250,7 @@ export class GroupWatcher {
         break;
       case 'GROUP_ADD_ROBOT':
         if (!d.group_openid) break;
-        this.logger.info(`机器人被加入群 ${d.group_openid}`);
+        this.logger.info(`机器人加入群 ${d.group_openid}`);
         // 回调里要读写 state.json，抛错会变成 unhandledRejection（Node 默认直接退出进程），
         // 这里统一兜住，别让「登记入群」失败把整个机器人带崩
         Promise.resolve(this.onAdd(d.group_openid, { source: 'GROUP_ADD_ROBOT' })).catch((err) =>
@@ -285,7 +285,7 @@ export class GroupWatcher {
       }
       case 'GROUP_DEL_ROBOT':
         if (!d.group_openid) break;
-        this.logger.info(`机器人被移出群 ${d.group_openid}`);
+        this.logger.info(`机器人移出群 ${d.group_openid}`);
         Promise.resolve(this.onRemove(d.group_openid)).catch((err) =>
           this.logger.error(`处理移出群事件失败：${err.message}`),
         );

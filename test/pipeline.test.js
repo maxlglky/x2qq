@@ -48,6 +48,7 @@ import {
   formatRouteChain,
   hasApiConfig,
   parseQuotaResetMs,
+  routeTag,
   translateConfig,
   translateWithApi,
   translateWithCli,
@@ -3957,8 +3958,10 @@ test('模型路由配置解析：支持 cli.routes、api.routes、跨通道 tran
   assert.equal(conf.routes.length, 6);
   assert.equal(
     formatRouteChain(conf),
-    'Claude Sonnet 5.5 → Gemini Helium → gemini-4-neon-low → o4-mini → 主力API → 备用API → X 自动翻译',
+    'Claude Sonnet 5.5（Agent CLI） → Gemini Helium（Agent CLI） → gemini-4-neon-low（Agent CLI） → o4-mini（Agent CLI） → 主力API（LLM API） → 备用API（LLM API） → X 自动翻译',
   );
+  assert.equal(routeTag(conf.routes[0]), 'Claude Sonnet 5.5（Agent CLI）');
+  assert.equal(routeTag(conf.routes[4]), '主力API（LLM API）');
   assert.equal(hasApiConfig(conf.api), true);
 
   // 2. 顶层 translate.routes 跨通道自由混排（CLI → API → CLI）
@@ -4637,4 +4640,391 @@ test('Poller 推送失败（含无抛错未送达）、无权限 40034105、素�
     globalThis.WebSocket = OrigWebSocket;
     gwSrv.close();
   }
+});
+
+test('全站拉取故障部分恢复时不误发「全部已恢复」，也不会立刻串扰触发单账号告警', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-alert-partial-'));
+  const store = new Store(join(dir, 'state.json'));
+  await store.load();
+
+  const alerts = [];
+  const fakeQq = {
+    sendGroupText: async (target, content) => {
+      alerts.push({ target, content });
+    },
+  };
+  const cfg = {
+    ...baseConfig({ forward: { accountStaggerSec: 0 } }),
+    accounts: [
+      { key: 'a1', handle: 'acc_one', displayName: '账号一', provider: 'file' },
+      { key: 'a2', handle: 'acc_two', displayName: '账号二', provider: 'file' },
+      { key: 'a3', handle: 'acc_three', displayName: '账号三', provider: 'file' },
+    ],
+    alert: {
+      enabled: true,
+      targets: ['c2c:ADMIN1'],
+      cooldownMinutes: 60,
+      fetchFailThreshold: 3,
+      notifyRecovery: true,
+    },
+  };
+  const alerter = new AdminAlerter({ cfg, qq: fakeQq, logger: captureLogger() });
+  const poller = new Poller({ cfg, qq: fakeQq, store, logger: captureLogger(), alerter });
+
+  let mode = 'allFail';
+  poller.collectTweets = async (acc) => {
+    if (mode === 'allFail') throw new Error('read ECONNRESET');
+    if (mode === 'onlyA1Fail' && acc.key === 'a1') throw new Error('read ECONNRESET');
+    return [];
+  };
+
+  // 1. 场景一：全站连续 4 轮失败 → 第 5 轮 2/3 恢复、a1 尾随失败 1 次 → 第 6 轮全部恢复
+  await poller.tick();
+  await poller.tick();
+  await poller.tick();
+  await poller.tick();
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].content, /^🚨 告警：全部账号拉取连续失败/);
+
+  // 模拟恢复边缘：a1 仍在失败（总计第 5 轮），a2/a3 已正常
+  mode = 'onlyA1Fail';
+  await poller.tick();
+  assert.equal(
+    alerts.length,
+    1,
+    '仅部分账号恢复时不得误发「全部账号拉取已恢复」，也不得把全站故障轮次算成单账号立刻再告警',
+  );
+
+  // 下一轮 3/3 全部正常：此时才发送唯一一条「全部账号拉取已恢复」
+  mode = 'allOk';
+  await poller.tick();
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1].content, /^✅ 恢复：全部账号拉取已恢复/);
+  assert.match(alerts[1].content, /此前连续失败 4 轮/);
+
+  // 2. 场景二：全站故障后 a2/a3 恢复，但 a1 确实独立损坏，持续再失败满 3 轮后才切换为单账号告警
+  mode = 'allFail';
+  await poller.tick();
+  await poller.tick();
+  await poller.tick();
+  assert.equal(alerts.length, 3);
+  assert.match(alerts[2].content, /^🚨 告警：全部账号拉取连续失败/);
+
+  mode = 'onlyA1Fail';
+  await poller.tick(); // a1 独立失败第 1 轮
+  await poller.tick(); // a1 独立失败第 2 轮
+  assert.equal(alerts.length, 3, '全站故障后单账号独立失败未达阈值前不打扰');
+
+  await poller.tick(); // a1 独立失败第 3 轮 → 静默清理全站故障并切换为单账号告警
+  assert.equal(alerts.length, 4, '应直接转为单账号告警，不误发「全部已恢复」');
+  assert.match(alerts[3].content, /^🚨 告警：账号 \[acc_one\] 连续拉取失败/);
+  assert.match(alerts[3].content, /其余 2\/3 个账号已正常/);
+
+  // 随后 a1 也恢复正常 → 只发该账号的恢复通知
+  mode = 'allOk';
+  await poller.tick();
+  assert.equal(alerts.length, 5);
+  assert.match(alerts[4].content, /^✅ 恢复：账号 \[acc_one\] 拉取已恢复/);
+});
+
+test('Poller 拉取故障状态机边界：全站再故障、Cookie 401/403 混杂/切换、预存单账号告警接管与 threshold=1/单账号', async () => {
+  // 1. 全站故障 → 部分恢复 → 再次全站故障 → 全部恢复；以及全站故障后仅剩 Cookie 403 / 全部转 401
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'x2qq-alert-edge1-'));
+    const store = new Store(join(dir, 'state.json'));
+    await store.load();
+    const alerts = [];
+    const fakeQq = {
+      sendGroupText: async (target, content) => {
+        alerts.push({ target, content });
+      },
+    };
+    const cfg = {
+      ...baseConfig({ forward: { accountStaggerSec: 0 } }),
+      accounts: [
+        { key: 'a1', handle: 'acc_one', displayName: '账号一', provider: 'file' },
+        { key: 'a2', handle: 'acc_two', displayName: '账号二', provider: 'file' },
+        { key: 'a3', handle: 'acc_three', displayName: '账号三', provider: 'file' },
+      ],
+      alert: {
+        enabled: true,
+        targets: ['c2c:ADMIN1'],
+        cooldownMinutes: 60,
+        fetchFailThreshold: 3,
+        notifyRecovery: true,
+      },
+    };
+    const alerter = new AdminAlerter({ cfg, qq: fakeQq, logger: captureLogger() });
+    const poller = new Poller({ cfg, qq: fakeQq, store, logger: captureLogger(), alerter });
+
+    let mode = 'allFail';
+    poller.collectTweets = async (acc) => {
+      if (mode === 'allFail') throw new Error('read ECONNRESET');
+      if (mode === 'onlyA1Fail' && acc.key === 'a1') throw new Error('read ECONNRESET');
+      if (mode === 'onlyA1Cookie403' && acc.key === 'a1') {
+        throw Object.assign(new Error('X 拒绝了请求（403），cookie 可能已失效'), { code: 403 });
+      }
+      if (mode === 'allCookie401') {
+        throw Object.assign(new Error('X 拒绝了请求（401），cookie 可能已失效'), { code: 401 });
+      }
+      if (mode === 'a1CookieOthersNet') {
+        if (acc.key === 'a1') throw Object.assign(new Error('HTTP 403'), { code: 403 });
+        throw new Error('read ECONNRESET');
+      }
+      return [];
+    };
+
+    // 1a. 全站失败 3 轮 → 部分恢复 2 轮 → 再次全站失败 → 部分恢复 1 轮（独立计数应已重置，不误报单账号）→ 全恢复
+    await poller.tick();
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 1);
+
+    mode = 'onlyA1Fail';
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 1);
+
+    mode = 'allFail';
+    await poller.tick(); // 再次全站失败：清零单账号观察计数
+    assert.equal(alerts.length, 1);
+
+    mode = 'onlyA1Fail';
+    await poller.tick(); // 若未清零此处 iso 会变 3 误报单账号
+    assert.equal(alerts.length, 1, '再次全站失败后应重置单账号观察计数，不能在恢复首轮误报单账号');
+
+    mode = 'allOk';
+    await poller.tick();
+    assert.equal(alerts.length, 2);
+    assert.match(alerts[1].content, /^✅ 恢复：全部账号拉取已恢复/);
+    assert.match(alerts[1].content, /此前连续失败 4 轮/);
+
+    // 1b. 全站故障后部分恢复，仅剩账号为 Cookie 403：应静默退出全站观察期，恢复后仅发 Cookie 恢复通知
+    mode = 'allFail';
+    await poller.tick();
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 3);
+    assert.match(alerts[2].content, /^🚨 告警：全部账号拉取连续失败/);
+
+    mode = 'onlyA1Cookie403';
+    await poller.tick();
+    assert.equal(alerts.length, 4);
+    assert.match(alerts[3].content, /^🚨 告警：X Cookie 可能已失效/);
+    assert.equal(poller.globalFetchOutageActive, false, '仅剩 Cookie 403 时应静默结束全站网络观察态');
+
+    mode = 'allOk';
+    await poller.tick();
+    assert.equal(alerts.length, 5, '恢复时只应发一条 Cookie 恢复通知，不应重复发全站恢复');
+    assert.match(alerts[4].content, /^✅ 恢复：X Cookie 拉取已恢复/);
+
+    // 1c. 全站网络故障直接演变为全站 Cookie 401：应由 Cookie 告警接管，恢复后不重复发两条恢复
+    mode = 'allFail';
+    await poller.tick();
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 6);
+
+    mode = 'allCookie401';
+    await poller.tick();
+    assert.equal(alerts.length, 7);
+    assert.match(alerts[6].content, /^🚨 告警：X Cookie 可能已失效/);
+    assert.equal(poller.globalFetchOutageActive, false);
+
+    mode = 'allOk';
+    await poller.tick();
+    assert.equal(alerts.length, 8);
+    assert.match(alerts[7].content, /^✅ 恢复：X Cookie 拉取已恢复/);
+
+    // 1d. 非全站故障态下：a1 报 Cookie 403 同时其余账号报网络失败 2 轮，第 3 轮 a1/a3 恢复而 a2 仍网络失败 → a2 应立刻按满 3 轮告警
+    mode = 'a1CookieOthersNet';
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 9);
+    assert.match(alerts[8].content, /^🚨 告警：X Cookie 可能已失效/);
+
+    poller.collectTweets = async (acc) => {
+      if (acc.key === 'a2') throw new Error('read ECONNRESET');
+      return [];
+    };
+    await poller.tick();
+    assert.equal(alerts.length, 11, 'Cookie 恢复且 a2 连续网络失败满 3 轮应立即触发单账号告警');
+    assert.match(alerts[9].content, /^✅ 恢复：X Cookie 拉取已恢复/);
+    assert.match(alerts[10].content, /^🚨 告警：账号 \[acc_two\] 连续拉取失败/);
+  }
+
+  // 2. 预存单账号告警 → 全站故障接管 → 退回单账号告警（不得被旧单账号冷却吞掉）
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'x2qq-alert-edge2-'));
+    const store = new Store(join(dir, 'state.json'));
+    await store.load();
+    const alerts = [];
+    const fakeQq = {
+      sendGroupText: async (target, content) => {
+        alerts.push({ target, content });
+      },
+    };
+    const cfg = {
+      ...baseConfig({ forward: { accountStaggerSec: 0 } }),
+      accounts: [
+        { key: 'a1', handle: 'acc_one', displayName: '账号一', provider: 'file' },
+        { key: 'a2', handle: 'acc_two', displayName: '账号二', provider: 'file' },
+        { key: 'a3', handle: 'acc_three', displayName: '账号三', provider: 'file' },
+      ],
+      alert: {
+        enabled: true,
+        targets: ['c2c:ADMIN1'],
+        cooldownMinutes: 60,
+        fetchFailThreshold: 3,
+        notifyRecovery: true,
+      },
+    };
+    const alerter = new AdminAlerter({ cfg, qq: fakeQq, logger: captureLogger() });
+    const poller = new Poller({ cfg, qq: fakeQq, store, logger: captureLogger(), alerter });
+
+    let mode = 'onlyA1Fail';
+    poller.collectTweets = async (acc) => {
+      if (mode === 'allFail') throw new Error('read ECONNRESET');
+      if (mode === 'onlyA1Fail' && acc.key === 'a1') throw new Error('User not found');
+      return [];
+    };
+
+    await poller.tick();
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0].content, /^🚨 告警：账号 \[acc_one\] 连续拉取失败/);
+
+    mode = 'allFail';
+    await poller.tick();
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 2);
+    assert.match(alerts[1].content, /^🚨 告警：全部账号拉取连续失败/);
+
+    mode = 'onlyA1Fail';
+    await poller.tick();
+    await poller.tick();
+    assert.equal(alerts.length, 2);
+    await poller.tick();
+    assert.equal(alerts.length, 3, '全站故障接管后再退回单账号故障时，不应被全站前的旧冷却静默吞掉');
+    assert.match(alerts[2].content, /^🚨 告警：账号 \[acc_one\] 连续拉取失败/);
+    assert.match(alerts[2].content, /其余 2\/3 个账号已正常/);
+
+    mode = 'allOk';
+    await poller.tick();
+    assert.equal(alerts.length, 4);
+    assert.match(alerts[3].content, /^✅ 恢复：账号 \[acc_one\] 拉取已恢复/);
+  }
+
+  // 3. fetchFailThreshold = 1 与单账号（accounts.length === 1）边界
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'x2qq-alert-edge3-'));
+    const store = new Store(join(dir, 'state.json'));
+    await store.load();
+    const alerts = [];
+    const fakeQq = {
+      sendGroupText: async (target, content) => {
+        alerts.push({ target, content });
+      },
+    };
+    const cfg = {
+      ...baseConfig({ forward: { accountStaggerSec: 0 } }),
+      accounts: [{ key: 'solo', handle: 'solo_acc', displayName: '独苗', provider: 'file' }],
+      alert: {
+        enabled: true,
+        targets: ['c2c:ADMIN1'],
+        cooldownMinutes: 60,
+        fetchFailThreshold: 1,
+        notifyRecovery: true,
+      },
+    };
+    const alerter = new AdminAlerter({ cfg, qq: fakeQq, logger: captureLogger() });
+    const poller = new Poller({ cfg, qq: fakeQq, store, logger: captureLogger(), alerter });
+
+    let fail = true;
+    poller.collectTweets = async () => {
+      if (fail) throw new Error('read ECONNRESET');
+      return [];
+    };
+
+    await poller.tick();
+    assert.equal(alerts.length, 1);
+    assert.match(alerts[0].content, /^🚨 告警：全部账号拉取连续失败/);
+    assert.match(alerts[0].content, /全部 1 个账号/);
+
+    fail = false;
+    await poller.tick();
+    assert.equal(alerts.length, 2);
+    assert.match(alerts[1].content, /^✅ 恢复：全部账号拉取已恢复/);
+    assert.match(alerts[1].content, /此前连续失败 1 轮/);
+  }
+});
+
+test('AdminAlerter.clear 并发等待全部在途告警（含 force 并发），清理后不复活也不误发恢复通知', async () => {
+  const sent = [];
+  const resolvers = [];
+  const qq = {
+    sendGroupText: async (_target, content) => {
+      await new Promise((resolve) => {
+        resolvers.push(() => {
+          sent.push(content);
+          resolve();
+        });
+      });
+    },
+  };
+  const alerter = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 60, notifyRecovery: true } },
+    qq,
+    logger: captureLogger(),
+  });
+
+  // 触发一条慢发送 notify 与一条同 key 并发 force notify，随后调用 clear
+  const pSlow = alerter.notify('race_key', { title: '慢告警', lines: ['原因：1'] });
+  const pForce = alerter.notify('race_key', { title: '强制告警', lines: ['原因：2'], force: true });
+  const pClear = alerter.clear('race_key');
+
+  // 让 force 先结束、慢告警后结束：clear 必须等待二者都完成后再删除状态
+  assert.equal(resolvers.length, 2);
+  resolvers[1]();
+  await pForce;
+  resolvers[0]();
+  const [slowRes, cleared] = await Promise.all([pSlow, pClear]);
+  assert.equal(slowRes.sent, 1);
+  assert.equal(cleared, true);
+  assert.equal(sent.length, 2);
+
+  // clear 后状态已干净：resolve 不应发恢复，再次 notify 不应被冷却拦截
+  const rec = await alerter.resolve('race_key', { detail: '不应发送' });
+  assert.equal(rec.skipped, true);
+  assert.equal(sent.length, 2);
+
+  const pAfter = alerter.notify('race_key', { title: '新告警', lines: ['原因：3'] });
+  assert.equal(resolvers.length, 3);
+  resolvers[2]();
+  const afterRes = await pAfter;
+  assert.equal(afterRes.sent, 1);
+  assert.equal(sent.length, 3);
+});
+
+test('routeTag 与 formatRouteChain 边界处理：缺 label、空项、空 custom CLI 与已有后缀不重复拼接', () => {
+  assert.equal(routeTag(null), '未知路由');
+  assert.equal(routeTag({ type: 'cli', displayName: '主模' }), '主模（Agent CLI）');
+  assert.equal(routeTag({ type: 'cli', model: 'm1' }), 'm1（Agent CLI）');
+  assert.equal(routeTag({ type: 'cli', label: 'Agent CLI' }), 'Agent CLI');
+  assert.equal(routeTag({ type: 'cli' }), 'Agent CLI');
+  assert.equal(routeTag({ type: 'api' }), 'AI（LLM API）');
+  assert.equal(routeTag({ type: 'cli', label: '主模（Agent CLI）' }), '主模（Agent CLI）');
+  assert.equal(
+    formatRouteChain({
+      provider: 'auto',
+      routes: [null, { type: 'cli', model: 'm1' }, { type: 'api', displayName: '备模' }, { type: 'cli', label: 'Agent CLI' }],
+    }),
+    'm1（Agent CLI） → 备模（LLM API） → Agent CLI → X 自动翻译',
+  );
+  assert.equal(
+    formatRouteChain({ provider: 'cli', routes: [null, undefined] }),
+    'X 自动翻译（未配齐可用模型路由）',
+  );
 });

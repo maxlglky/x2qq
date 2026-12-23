@@ -642,7 +642,7 @@ Gateway(WS)                    Poller                       QQ OpenAPI
 ### 测试与调试技巧
 
 ```bash
-node test/pipeline.test.js          # 91 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、告警、端到端
+node test/pipeline.test.js          # 95 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、告警、端到端
 node src/main.js once --dry-run     # 真跑一轮但只打印，改样式时最常用
 node src/main.js xprobe             # 只验证 X 侧
 ```

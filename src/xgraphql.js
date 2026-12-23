@@ -239,7 +239,7 @@ export class XCookieClient {
       if (filled && this.queryIds.UserTweets && this.queryIds.UserByScreenName) {
         if (this.logger) {
           this.logger.warn(
-            'X 首页已不再内联前端 js 包，抓不到新 queryId；改用内置兜底表（若接口开始报 400，说明 X 已轮换，需要更新 BUILTIN_QUERY_IDS）',
+            'X 首页已不再内联前端 JS 包，抓不到新 queryId；改用内置兜底表（若接口开始报 400，说明 X 已轮换，需要更新 BUILTIN_QUERY_IDS）',
           );
         }
         return this.queryIds;

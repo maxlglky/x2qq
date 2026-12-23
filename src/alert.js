@@ -120,8 +120,19 @@ export class AdminAlerter {
     this.now = now;
     // key -> { alertedAt, lastAttemptOk, delivered, suppressed, title }
     this.incidents = new Map();
-    // key -> { promise, suppressed }（避免并发重复发信，并让 resolve 等待在途告警落定）
+    // key -> { promise, suppressed }（最新在途告警，用于并发折叠）
     this.inFlight = new Map();
+    // key -> Set<{ promise, suppressed }>（追踪同 key 全部在途发送，避免 force 并发覆盖后旧请求复活已清理事故）
+    this.pendingSends = new Map();
+  }
+
+  /** 等待同 key 全部在途告警发送完成，确保 resolve / clear 不会与在途写入竞态。 */
+  async waitInFlight(k) {
+    while (true) {
+      const pending = this.pendingSends.get(k);
+      if (!pending || pending.size === 0) break;
+      await Promise.allSettled([...pending].map((f) => f.promise));
+    }
   }
 
   get enabled() {
@@ -206,35 +217,53 @@ export class AdminAlerter {
     }
 
     const flight = { suppressed: 0, promise: null };
+    let pending = this.pendingSends.get(k);
+    if (!pending) {
+      pending = new Set();
+      this.pendingSends.set(k, pending);
+    }
+    pending.add(flight);
+    this.inFlight.set(k, flight);
+
     const sendPromise = (async () => {
-      const { sent, errors } = await this.sendToTargets(body.join('\n'));
-      if (sent > 0) {
-        this.incidents.set(k, {
-          alertedAt: now,
-          lastAttemptOk: true,
-          delivered: true,
-          suppressed: flight.suppressed,
-          title: title || prev?.title || '系统异常',
-        });
-        this.logger?.info?.(`已向管理员发送告警（${title || k}，送达 ${sent}/${this.config.targets.length}）`);
-      } else {
-        this.incidents.set(k, {
-          alertedAt: now,
-          lastAttemptOk: false,
-          delivered: Boolean(prev?.delivered),
-          suppressed: prev?.delivered ? (prev.suppressed || 0) + flight.suppressed : 0,
-          title: title || prev?.title || '系统异常',
-        });
+      try {
+        const { sent, errors } = await this.sendToTargets(body.join('\n'));
+        if (sent > 0) {
+          this.incidents.set(k, {
+            alertedAt: now,
+            lastAttemptOk: true,
+            delivered: true,
+            suppressed: flight.suppressed,
+            title: title || prev?.title || '系统异常',
+          });
+          this.logger?.info?.(`已向管理员发送告警（${title || k}，送达 ${sent}/${this.config.targets.length}）`);
+        } else {
+          this.incidents.set(k, {
+            alertedAt: now,
+            lastAttemptOk: false,
+            delivered: Boolean(prev?.delivered),
+            suppressed: prev?.delivered ? (prev.suppressed || 0) + flight.suppressed : 0,
+            title: title || prev?.title || '系统异常',
+          });
+        }
+        return { sent, errors };
+      } finally {
+        pending.delete(flight);
+        if (pending.size === 0 && this.pendingSends.get(k) === pending) {
+          this.pendingSends.delete(k);
+        }
+        if (this.inFlight.get(k) === flight) {
+          if (pending.size > 0) {
+            const remaining = [...pending];
+            this.inFlight.set(k, remaining[remaining.length - 1]);
+          } else {
+            this.inFlight.delete(k);
+          }
+        }
       }
-      return { sent, errors };
     })();
     flight.promise = sendPromise;
-    this.inFlight.set(k, flight);
-    try {
-      return await sendPromise;
-    } finally {
-      if (this.inFlight.get(k) === flight) this.inFlight.delete(k);
-    }
+    return await sendPromise;
   }
 
   /**
@@ -242,10 +271,7 @@ export class AdminAlerter {
    */
   async resolve(key, { title, detail = '' } = {}) {
     const k = String(key || 'general');
-    const flight = this.inFlight.get(k);
-    if (flight) {
-      await flight.promise.catch(() => {});
-    }
+    await this.waitInFlight(k);
     const prev = this.incidents.get(k);
     if (!prev) return { sent: 0, skipped: true };
     this.incidents.delete(k);
@@ -264,8 +290,18 @@ export class AdminAlerter {
 
     const { sent, errors } = await this.sendToTargets(body.join('\n'));
     if (sent > 0) {
-      this.logger?.info?.(`已向管理员发送恢复通知（${title || prev.title}）`);
+      this.logger?.info?.(`已向管理员发送恢复通知（${title || prev.title}，送达 ${sent}/${this.config.targets.length}）`);
     }
     return { sent, errors };
+  }
+
+  /**
+   * 静默清理某类事故状态（不发送恢复通知）。
+   * 适用于全站拉取故障演变为单账号独立故障等状态切换场景，避免发出误导性的「全部已恢复」。
+   */
+  async clear(key) {
+    const k = String(key || 'general');
+    await this.waitInFlight(k);
+    return this.incidents.delete(k);
   }
 }

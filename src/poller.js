@@ -48,10 +48,14 @@ export class Poller {
     // 推文详情缓存：一轮里翻译、引用块、回复块会反复用到同一条推文
     this.detailCache = new Map();
     // 单条模型路由的独立短时熔断：某条路由配额耗尽、超时或不可用后只冷却该路由，
-    // 其它备用路由（如 agy 的备用模型或大模型 API）立即接手，不互相牵连。
+    // 其它备用路由（如 Agent CLI 的备用模型或 LLM API）立即接手，不互相牵连。
     this.routeCooldowns = new Map();
     // 全部账号连续整轮拉取失败次数（用于聚合判定代理/网络全面中断）
     this.allFetchFailRounds = 0;
+    // 是否正处于已触发全站拉取故障的恢复观察期（防止部分恢复时误报「全部已恢复」并紧接单账号误告警）
+    this.globalFetchOutageActive = false;
+    // 独立于全站故障之外的单账号连续失败计数（全站故障触发时重置，避免把全站故障轮次算成单账号故障）
+    this.isolatedAccountFailures = new Map();
   }
 
   /** 带缓存的 fetchTweetDetail（10 分钟内复用，避免重复请求 fxtwitter）。 */
@@ -274,7 +278,7 @@ export class Poller {
 
     if (conf.provider !== 'x' && source) {
       if (conf.routes.length === 0 && conf.provider === 'api') {
-        this.logger.warn('大模型翻译配置不全（需要 baseUrl / apiKey / model），回退到 X 自动翻译');
+        this.logger.warn('LLM API 翻译配置不全（需要 baseUrl / apiKey / model），回退到 X 自动翻译');
       }
       let lastRouteErr = null;
       for (let i = 0; i < conf.routes.length; i += 1) {
@@ -496,7 +500,9 @@ export class Poller {
     const okLogNames = [];
     let sawCookieErr = false;
     const silent = Boolean(options.seed || options.dryRun);
+    const threshold = this.alerter?.config?.fetchFailThreshold ?? 3;
     this.accountFailures ||= new Map();
+    this.isolatedAccountFailures ||= new Map();
     for (const account of accounts) {
       const label = account.key || account.handle || 'default';
       // 内部（已读记录 / 开关 / 失败计数）一律用 key，日志统一显示 handle，
@@ -510,6 +516,7 @@ export class Poller {
         const r = await this.tickAccount(account, options);
         const prevFailTimes = this.accountFailures.get(label) || 0;
         this.accountFailures.delete(label);
+        this.isolatedAccountFailures.delete(label);
         okLogNames.push(logName);
         if (!silent && prevFailTimes > 0) {
           await this.alerter?.resolve(`x_fetch_account:${label}`, {
@@ -533,7 +540,7 @@ export class Poller {
         // 单次失败多半是代理抖动（已自动重试过），连续失败才算真出问题
         if (times === 1) {
           this.logger.warn(
-            `[${logName}] 本轮拉取失败（${err.message}），下一轮会自动再试；连续失败 3 次以上再排查网络/cookie`,
+            `[${logName}] 本轮拉取失败（${err.message}），下一轮将自动重试；连续失败 ${threshold} 轮以上再排查网络或 Cookie`,
           );
         } else {
           this.logger.error(`[${logName}] 连续 ${times} 轮拉取失败：${err.message}`);
@@ -565,39 +572,123 @@ export class Poller {
           detail,
         });
       }
-      const threshold = this.alerter?.config?.fetchFailThreshold ?? 3;
       if (accounts.length > 0 && fetchFailed.length === accounts.length) {
-        this.allFetchFailRounds += 1;
-        if (!sawCookieErr && this.allFetchFailRounds >= threshold) {
-          await this.alerter?.notify('x_fetch_all_failed', {
-            title: '全部账号拉取连续失败',
-            lines: [
-              `范围：全部 ${accounts.length} 个账号`,
-              `连续失败：${this.allFetchFailRounds} 轮`,
-              `原因：${fetchFailed[0].err.message}`,
-              '建议：请检查本地代理连通性、网络状态或 X Cookie',
-            ],
-          });
+        const nonCookieFailed = fetchFailed.filter((item) => !isAuthCookieError(item.err));
+        if (!sawCookieErr) {
+          this.allFetchFailRounds += 1;
+          if (this.allFetchFailRounds >= threshold) {
+            // 进入全站拉取故障态：清零单账号独立计数，避免恢复边缘某账号尾随失败 1 次立刻误触发单账号告警
+            this.globalFetchOutageActive = true;
+            this.isolatedAccountFailures.clear();
+            const res = await this.alerter?.notify('x_fetch_all_failed', {
+              title: '全部账号拉取连续失败',
+              lines: [
+                `范围：全部 ${accounts.length} 个账号`,
+                `连续失败：${this.allFetchFailRounds} 轮`,
+                `原因：${fetchFailed[0].err.message}`,
+                '建议：请检查本地代理连通性、网络状态或 X Cookie',
+              ],
+            });
+            // 全站故障告警真正送达后，静默清理此前已挂起的单账号故障态：
+            // 避免全部恢复时重复发两条恢复通知，也避免后续退回单账号故障时被旧单账号冷却吞掉告警
+            if (res?.sent > 0) {
+              for (const item of fetchFailed) {
+                await this.alerter?.clear(`x_fetch_account:${item.label}`);
+              }
+            }
+          } else {
+            for (const item of fetchFailed) {
+              const iso = (this.isolatedAccountFailures.get(item.label) || 0) + 1;
+              this.isolatedAccountFailures.set(item.label, iso);
+            }
+          }
+        } else if (nonCookieFailed.length === 0) {
+          // 全部账号均为鉴权/Cookie 失败（已由 x_cookie_invalid 接管告警），清理旧网络全站故障态避免恢复时重复通知
+          this.allFetchFailRounds = 0;
+          this.isolatedAccountFailures.clear();
+          if (this.globalFetchOutageActive) {
+            this.globalFetchOutageActive = false;
+            await this.alerter?.clear('x_fetch_all_failed');
+          }
+        } else if (this.globalFetchOutageActive) {
+          // 仍处于全站故障且本轮全部账号失败（混杂 Cookie 与网络错误），清空部分恢复观察计数
+          this.isolatedAccountFailures.clear();
+        } else {
+          // 混杂个别账号 401/403 与其余账号网络失败时，保留非 Cookie 失败账号的独立连续失败计数
+          for (const item of nonCookieFailed) {
+            const iso = (this.isolatedAccountFailures.get(item.label) || 0) + 1;
+            this.isolatedAccountFailures.set(item.label, iso);
+          }
         }
-      } else {
-        if (this.allFetchFailRounds > 0) {
+      } else if (accounts.length > 0 && fetchFailed.length === 0) {
+        // 只有全部账号均成功拉取时，才宣告「全部账号拉取已恢复」
+        this.isolatedAccountFailures.clear();
+        if (this.allFetchFailRounds > 0 || this.globalFetchOutageActive) {
           const prevAll = this.allFetchFailRounds;
           this.allFetchFailRounds = 0;
+          this.globalFetchOutageActive = false;
           await this.alerter?.resolve('x_fetch_all_failed', {
             title: '全部账号拉取已恢复',
             detail: `此前连续失败 ${prevAll} 轮`,
           });
         }
-        for (const item of fetchFailed) {
-          if (!isAuthCookieError(item.err) && item.times >= threshold) {
-            await this.alerter?.notify(`x_fetch_account:${item.label}`, {
-              title: `账号 [${item.logName}] 连续拉取失败`,
-              lines: [
-                `连续失败：${item.times} 轮`,
-                `原因：${item.err.message}`,
-                '建议：请检查该账号状态、网络代理或 X Cookie',
-              ],
-            });
+      } else if (accounts.length > 0) {
+        // 部分账号成功、部分账号失败
+        const nonCookieFailed = fetchFailed.filter((item) => !isAuthCookieError(item.err));
+        if (this.globalFetchOutageActive) {
+          if (nonCookieFailed.length === 0) {
+            // 其余账号均已恢复，仅剩的失败账号全部属于鉴权/Cookie 错误（已触发 x_cookie_invalid），
+            // 静默结束全站网络故障观察期，避免永久卡在观察态或后续重复发两条恢复通知
+            this.globalFetchOutageActive = false;
+            this.allFetchFailRounds = 0;
+            this.isolatedAccountFailures.clear();
+            await this.alerter?.clear('x_fetch_all_failed');
+          } else {
+            // 处于全站故障后的部分恢复观察期：不误发「全部已恢复」，改为从头累计仍失败账号的独立失败轮次；
+            // 若下轮全部恢复则补发「全部已恢复」；若个别账号持续独立失败达阈值则切换为单账号告警。
+            const escalated = [];
+            for (const item of nonCookieFailed) {
+              const iso = (this.isolatedAccountFailures.get(item.label) || 0) + 1;
+              this.isolatedAccountFailures.set(item.label, iso);
+              if (iso >= threshold) escalated.push({ ...item, iso });
+            }
+            if (escalated.length > 0) {
+              this.globalFetchOutageActive = false;
+              this.allFetchFailRounds = 0;
+              await this.alerter?.clear('x_fetch_all_failed');
+              const okScope = fetchFailed.length === 1 ? '其余' : '已有';
+              for (const item of escalated) {
+                await this.alerter?.notify(`x_fetch_account:${item.label}`, {
+                  title: `账号 [${item.logName}] 连续拉取失败`,
+                  lines: [
+                    `连续失败：${item.times} 轮（${okScope} ${okLogNames.length}/${accounts.length} 个账号已正常，本账号仍连续失败 ${item.iso} 轮）`,
+                    `原因：${item.err.message}`,
+                    '建议：请检查该账号状态、网络代理或 X Cookie',
+                  ],
+                });
+              }
+            } else {
+              const failingNames = fetchFailed.map((f) => f.logName).join('、');
+              this.logger.info(
+                `拉取已部分恢复（${okLogNames.length}/${accounts.length} 个账号正常），仍有 ${fetchFailed.length} 个账号失败（${failingNames}），暂不发送全部恢复通知`,
+              );
+            }
+          }
+        } else {
+          this.allFetchFailRounds = 0;
+          for (const item of nonCookieFailed) {
+            const iso = (this.isolatedAccountFailures.get(item.label) || 0) + 1;
+            this.isolatedAccountFailures.set(item.label, iso);
+            if (iso >= threshold) {
+              await this.alerter?.notify(`x_fetch_account:${item.label}`, {
+                title: `账号 [${item.logName}] 连续拉取失败`,
+                lines: [
+                  `连续失败：${item.times} 轮`,
+                  `原因：${item.err.message}`,
+                  '建议：请检查该账号状态、网络代理或 X Cookie',
+                ],
+              });
+            }
           }
         }
       }
@@ -990,8 +1081,7 @@ export class Poller {
     if (!this.permissionWarnedAt || now - this.permissionWarnedAt > 3600_000) {
       this.permissionWarnedAt = now;
       this.logger.warn(
-        '主动消息无权限（40034105）：需要群主在手机QQ → 群设置 → 群机器人 → 该机器人 → 「设置权限」里开启「主动推送消息」。' +
-          '当前不标记已读，权限开通后会自动补推。',
+        '主动消息无权限（40034105）：请群主在手机 QQ → 群设置 → 群机器人 → 该机器人 → 设置权限中开启「主动推送消息」（当前不标记已读，开通后自动补推）',
       );
     }
   }

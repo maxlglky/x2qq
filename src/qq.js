@@ -250,7 +250,7 @@ export class QQClient {
     }
     // 只想要徽章（没有给任何头像候选）时不该报「拿不到头像」
     if (!out.avatar && candidates.length > 0) {
-      this.logger.warn('本条推送拿不到头像，卡片将不带头像');
+      this.logger.warn('获取头像失败，本条卡片将不带头像');
     }
 
     if (badgePath) {
@@ -354,7 +354,7 @@ export class QQClient {
       }
       if (dropped) {
         await this.saveMediaCache().catch(() => {});
-        this.logger.debug(`素材缓存核对：清掉 ${dropped} 条已失效的链接`);
+        this.logger.debug(`素材缓存核对：已清理 ${dropped} 条失效链接`);
       }
       return dropped;
     } catch (err) {
@@ -424,7 +424,7 @@ export class QQClient {
       }
       if (cacheChanged) await this.saveMediaCache().catch(() => {});
 
-      this.logger.info(`素材回收：库内 ${total} 张，按时间从旧到新删了 ${removed} 张`);
+      this.logger.info(`素材回收：库内 ${total} 张，按时间从旧到新删除 ${removed} 张`);
       return removed;
     } catch (err) {
       this.logger.warn(`素材回收失败：${err.message}`);
@@ -1035,7 +1035,7 @@ export class QQClient {
           if (!isViolationError(err)) throw err;
           const blocked = Math.max(images.length, mediaQueue.length);
           this.logger.warn(
-            `卡片里的图片被判违规（${err.message}），去掉图片重发，保留卡片排版`,
+            `卡片配图被判违规（${err.message}），移除配图并保留卡片排版重发`,
           );
           await this.sendGroupMarkdown(
             groupOpenid,
@@ -1079,7 +1079,7 @@ export class QQClient {
             if (isViolationError(err)) {
               // 单张图违规：跳过它，最后补一句说明，别让整条推送看起来「吞图」
               blockedImages += 1;
-              this.logger.warn(`配图被判违规，跳过这一张：${err.message}`);
+              this.logger.warn(`配图被判违规，已跳过该图：${err.message}`);
               continue;
             }
             result.errors.push(`图片: ${err.message}`);
@@ -1105,7 +1105,7 @@ export class QQClient {
           const extra = nextExtra();
           if (!extra) {
             result.videosSkipped = (result.videosSkipped || 0) + 1;
-            this.logger.warn('被动回复条数已用完，视频没能发出（不算发送成功）');
+            this.logger.warn('被动回复条数已用完，跳过剩余视频（不计入已发）');
             return;
           }
           const pick = this.pickVideoVariant(video, opts.maxVideoMB);

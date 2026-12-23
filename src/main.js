@@ -201,10 +201,10 @@ async function buildContext() {
 function printGroups(store, logger) {
   const groups = store.listGroups();
   if (!groups.length) {
-    logger.warn('暂无已登记的群。在群里 @ 机器人并发送「订阅」即可开启推送。');
+    logger.warn('暂无已登记会话，请在群里 @ 机器人发送「/订阅」开启推送');
     return;
   }
-  logger.info(`已登记 ${groups.length} 个群：`);
+  logger.info(`已登记 ${groups.length} 个会话：`);
   for (const g of groups) {
     const flag = g.enabled ? '推送:开' : '推送:关';
     const subs = Array.isArray(g.accounts) && g.accounts.length ? g.accounts.join(',') : '（无订阅）';
@@ -249,7 +249,7 @@ async function cmdDoctor() {
 
 
   console.log('');
-  if (ok) logger.info('基础检查通过。下一步：node src/main.js run 常驻，然后在群里 @ 机器人发送「订阅」');
+  if (ok) logger.info('基础检查通过，下一步运行 node src/main.js run 常驻并在群里 @ 机器人发送「/订阅」');
   else logger.error('检查未通过，请按上面的错误修复配置');
   return ok ? 0 : 1;
 }
@@ -303,7 +303,7 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     const r = await poller.sendTweetToGroup(latestPick.account, latestPick.tweet, openid, {
       replyTo: { msgId, seq: 1 },
     });
-    if (r?.errors?.length) logger.warn(`/最新 部分失败：${r.errors.join('；')}`);
+    if (r?.errors?.length) logger.warn(`${targetLabel(openid)} /最新 部分失败：${r.errors.join('；')}`);
     if (!r?.text) {
       await qq
         .sendGroupReply(openid, `❌ 最新推文发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
@@ -406,13 +406,13 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     const r = await poller.sendTweetToGroup(account, tweet, openid, {
       replyTo: { msgId, seq: 1 },
     });
-    if (r?.errors?.length) logger.warn(`/转推 部分失败：${r.errors.join('；')}`);
+    if (r?.errors?.length) logger.warn(`${targetLabel(openid)} /转推 部分失败：${r.errors.join('；')}`);
     if (!r?.text) {
       await qq
         .sendGroupReply(openid, `❌ 转推发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
         .catch(() => {});
     }
-    logger.info(`${targetLabel(openid)} 手动转推 ${id}（${account.handle || account.key}）`);
+    logger.info(`${targetLabel(openid)} 手动转推：[${account.handle || account.key}] ${id}`);
   } catch (err) {
     logger.warn(`手动转推失败：${err.message}`);
     try {
@@ -739,7 +739,7 @@ async function cmdWatch() {
 
   watcher.start();
   const words = (cfg.commands?.enable || []).join(' / ');
-  logger.info(`正在监听群事件… 在群里 @ 机器人并发送「${words}」即可开启推送（Ctrl+C 退出）`);
+  logger.info(`正在监听群与私聊事件，在群里 @ 机器人发送「${words}」即可开启推送（Ctrl+C 退出）`);
   await new Promise((resolvePromise) => {
     process.on('SIGINT', () => {
       watcher.stop();
@@ -909,7 +909,7 @@ async function cmdProbe(args) {
     else if (flag === '--handle' && value) cfg.x.handle = value;
   }
 
-  logger.info(`provider=${cfg.x.provider} proxy=${cfg.net.proxy || '（无）'} handle=@${cfg.x.handle}`);
+  logger.info(`探测配置：provider=${cfg.x.provider}，proxy=${cfg.net.proxy || '无'}，handle=@${cfg.x.handle}`);
   const poller = new Poller({ cfg, qq: null, store: null, logger, request });
   const collected = await poller.collectTweets();
   logger.info(`解析到 ${collected.length} 条有效推文（已按转推/回复/时效过滤）`);
@@ -978,7 +978,7 @@ async function cmdSendTest(args) {
     } catch (err) {
       const hint =
         err.code === 40034105
-          ? '（主动消息无权限：需要群主在手机QQ里给机器人开启「主动推送消息」权限，详见官方 FAQ）'
+          ? '（主动消息无权限：请群主在手机 QQ 中给该机器人开启「主动推送消息」权限）'
           : '';
       console.log(`群 ${group.openid}: 发送失败 ${err.message}${hint}`);
     }
@@ -1071,7 +1071,7 @@ async function cmdXprobe() {
     return 1;
   }
   logger.info(
-    `cookie：auth_token ${client.cookie.authToken ? '已读取' : '缺失'}${client.cookie.ct0 ? ' + ct0' : '（无 ct0）'}`,
+    `X Cookie：auth_token ${client.cookie.authToken ? '已读取' : '缺失'}${client.cookie.ct0 ? ' + ct0' : '（无 ct0）'}`,
   );
 
   await client.ensureQueryIds();
@@ -1169,8 +1169,7 @@ async function cmdGroups(args) {
   const daemonPid = await runningInstancePid();
   if (daemonPid && ['add', 'enable', 'disable', 'remove'].includes(action)) {
     logger.warn(
-      `检测到常驻进程正在运行（pid=${daemonPid}）：命令行改的群状态可能被它下一次保存覆盖。` +
-        '要让改动生效，请先停止守护进程再执行本命令，或在群里用指令（订阅/退订）修改。',
+      `检测到常驻进程正在运行（pid=${daemonPid}）：命令行修改的会话状态可能被其下次保存覆盖，请先停止常驻进程再执行或在聊天中用指令修改`,
     );
   }
   if (action === 'add' && openid) {

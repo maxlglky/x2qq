@@ -322,19 +322,31 @@ export function translateConfig(cfg = {}) {
   };
 }
 
-/** 日志里的路由短标签，例如「Agent CLI · 主力模型」「大模型 API · 备用模型」。 */
-export function routeTag(route) {
-  if (!route) return '未知路由';
-  const kind = route.type === 'cli' ? 'Agent CLI' : '大模型 API';
-  return `${kind} · ${route.label || route.model || route.command || 'AI'}`;
+function routeKindLabel(route) {
+  return route?.type === 'cli' ? 'Agent CLI' : 'LLM API';
 }
 
-/** 用于启动提示与 /翻译 开 回复的人类可读路由链描述。 */
+/** 日志里的路由短标签，例如「主力模型（Agent CLI）」「备用模型（LLM API）」。 */
+export function routeTag(route) {
+  if (!route) return '未知路由';
+  const kind = routeKindLabel(route);
+  const label = String(route.label || route.displayName || route.model || route.command || '').trim();
+  if (!label) return route.type === 'cli' ? kind : `AI（${kind}）`;
+  if (label === kind || label.endsWith(`（${kind}）`) || label.endsWith(`(${kind})`)) return label;
+  return `${label}（${kind}）`;
+}
+
+function routeLogPrefix(route) {
+  const tag = routeTag(route);
+  return tag.endsWith('）') ? tag : `${tag} `;
+}
+
+/** 用于启动提示与 /翻译 开 回复的人类可读路由链描述（带接入方式标注）。 */
 export function formatRouteChain(conf = {}) {
   if (!conf || conf.provider === 'x') return 'X 自带的中文翻译';
-  const list = Array.isArray(conf.routes) ? conf.routes : [];
+  const list = Array.isArray(conf.routes) ? conf.routes.filter(Boolean) : [];
   if (!list.length) return 'X 自动翻译（未配齐可用模型路由）';
-  return `${list.map((r) => r.label).join(' → ')} → X 自动翻译`;
+  return `${list.map((r) => routeTag(r)).join(' → ')} → X 自动翻译`;
 }
 
 /**
@@ -713,7 +725,7 @@ async function invokeCliWithRetry(
   { runCli = execAgentCli, netProxy = '', logger, retryDelayMs = 1000 } = {},
 ) {
   const retries = parseNonNegInt(cliCfg.retries, 1, 3);
-  const label = cliCfg.label || cliCfg.displayName || cliCfg.model || cliCfg.command || 'Agent CLI';
+  const prefix = routeLogPrefix({ ...cliCfg, type: 'cli' });
 
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -723,7 +735,7 @@ async function invokeCliWithRetry(
       lastErr = err;
       if (attempt >= retries || isNonRetryableCliError(err)) throw err;
       logger?.warn?.(
-        `Agent CLI（${label}）调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
+        `${prefix}调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
       );
       if (retryDelayMs > 0) await sleep(retryDelayMs);
     }
@@ -734,7 +746,7 @@ async function invokeCliWithRetry(
 /** 带可选自动重试的 API 调用（默认 retries=0 不重试，开启后仅对瞬态故障重试）。 */
 async function invokeApiWithRetry(fn, apiCfg = {}, { logger, retryDelayMs = 1000 } = {}) {
   const retries = parseNonNegInt(apiCfg.retries, 0, 3);
-  const label = apiCfg.label || apiCfg.displayName || apiCfg.model || 'AI';
+  const prefix = routeLogPrefix({ ...apiCfg, type: 'api' });
 
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -744,7 +756,7 @@ async function invokeApiWithRetry(fn, apiCfg = {}, { logger, retryDelayMs = 1000
       lastErr = err;
       if (attempt >= retries || isNonRetryableApiError(err)) throw err;
       logger?.warn?.(
-        `大模型 API（${label}）调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
+        `${prefix}调用失败（${err.message}），稍后重试（第 ${attempt + 1}/${retries} 次）`,
       );
       if (retryDelayMs > 0) await sleep(retryDelayMs);
     }
@@ -767,8 +779,8 @@ export async function translateWithCli(
   const raw = await invokeCliWithRetry(prompt, cliCfg, { runCli, netProxy, logger, retryDelayMs });
   const out = cleanTranslation(raw);
   if (!out) throw new Error('Agent CLI 没有返回译文');
-  const label = cliCfg.label || cliCfg.displayName || cliCfg.model || cliCfg.command || 'Agent CLI';
-  logger?.debug?.(`Agent CLI（${label}）翻译完成：${source.length} 字 → ${out.length} 字`);
+  const prefix = routeLogPrefix({ ...cliCfg, type: 'cli' });
+  logger?.debug?.(`${prefix}翻译完成：${source.length} 字 → ${out.length} 字`);
   return out;
 }
 
@@ -835,8 +847,8 @@ export async function translateWithApi(
     { logger, retryDelayMs },
   );
 
-  const label = apiCfg.label || apiCfg.displayName || apiCfg.model || 'AI';
-  logger?.debug?.(`大模型（${label}）翻译完成：${source.length} 字 → ${out.length} 字`);
+  const prefix = routeLogPrefix({ ...apiCfg, type: 'api' });
+  logger?.debug?.(`${prefix}翻译完成：${source.length} 字 → ${out.length} 字`);
   return out;
 }
 
@@ -880,8 +892,8 @@ export async function classifyPromoWithCli(
   const prompt = buildCliPrompt(PROMO_PROMPT, source.slice(0, 2000));
   const raw = await invokeCliWithRetry(prompt, cliCfg, { runCli, netProxy, logger, retryDelayMs });
   const result = parsePromoAnswer(raw);
-  const label = cliCfg.label || cliCfg.displayName || cliCfg.model || cliCfg.command || 'Agent CLI';
-  logger?.debug?.(`Agent CLI（${label}）推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
+  const prefix = routeLogPrefix({ ...cliCfg, type: 'cli' });
+  logger?.debug?.(`${prefix}推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
   return result;
 }
 
@@ -945,7 +957,7 @@ export async function classifyPromo(
     { logger, retryDelayMs },
   );
 
-  const label = apiCfg.label || apiCfg.displayName || apiCfg.model || 'AI';
-  logger?.debug?.(`大模型（${label}）推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
+  const prefix = routeLogPrefix({ ...apiCfg, type: 'api' });
+  logger?.debug?.(`${prefix}推广判定：${result.promo ? 'PROMO' : 'OK'}（${result.answer}）`);
   return result;
 }
