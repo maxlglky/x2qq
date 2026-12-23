@@ -312,12 +312,13 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `translate.cli.preset` | `agy` | CLI 预设：`agy`（Antigravity CLI）/ `claude` / `codex` / `gemini` / `custom` |
 | `translate.cli.command` | 随 `preset` | 可执行命令名或完整路径（如 `agy`、`claude`），直接复用本机已登录账号 |
 | `translate.cli.model` | — | 传给 CLI 的 `--model` 参数（例如 `agy models` 列出的模型 ID） |
-| `translate.cli.effort` | — | 思考/推理强度（`low` / `medium` / `high` / `xhigh` / `max`，供 `agy` / `claude` 的 `--effort` 使用） |
+| `translate.cli.effort` | — | 思考/推理强度（`none` / `low` / `medium` / `high` / `xhigh` / `max`，供 `agy` / `claude` 的 `--effort` 使用；若 `agy` 的 `model` 本身已带档位后缀如 `gemini-helium-low`，会自动省略 `--effort` 避免冲突） |
 | `translate.cli.args` | `[]` | 额外附加参数；`preset: "custom"` 时可用 `{{prompt}}` 占位（未写占位符则通过 stdin 传入） |
 | `translate.cli.outputFormat` | `json`（`agy`/`claude`）或 `text` | 输出解析格式：`json` 提取 `response` / `result` 字段，`text` 直接读 stdout |
-| `translate.cli.timeoutMs` | `60000` | 单次 CLI 调用超时（毫秒）；`json` 模式吐出完整结果即返回（不等退出清理），检测到交互式登录提示会立即中止降级 |
+| `translate.cli.timeoutMs` | `90000` | 单次 CLI 调用超时（毫秒）；`json` 模式吐出完整结果即返回（不等退出清理），检测到交互式登录提示会立即中止降级 |
 | `translate.cli.retries` | `1` | 瞬断重试次数（如代理 TLS 握手抖动导致静默认证偶发失败时，间隔 1s 自动重试；配额耗尽、模型不可用、找不到命令不重试；`0` = 不重试，上限 `3`） |
-| `translate.cli.cooldownMs` | `180000` | 单条 CLI 路由失败后的独立冷却时长（毫秒，默认 3 分钟；若错误带配额重置倒计时会自动拉长至最多 30 分钟），只冷却故障路由，备用模型立即接管；`0` = 不冷却 |
+| `translate.cli.cooldownMs` | `180000` | 单条 CLI 路由失败后的独立冷却时长（毫秒，默认 3 分钟；若错误带配额重置倒计时会自动拉长至最多 30 分钟），只冷却故障路由，备用模型立即接管；`0` = 关闭冷却 |
+| `translate.cli.timeoutCooldownMs` | `30000` | 单条 CLI 路由偶发超时后的独立短冷却时长（毫秒，留空自动取 `min(cooldownMs, 30000)`，上限不超过 `cooldownMs`），避免晚高峰单次超时连累后续几分钟的推文；`0` = 超时不冷却 |
 | `translate.cli.useProxy` | `true` | 是否自动把 `net.proxy` 注入子进程的 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` |
 | `translate.cli.proxy` | — | 单独为 CLI 指定代理（留空则按 `useProxy` 决定是否继承 `net.proxy`） |
 | `translate.cli.routes` | `[]` | Agent CLI 多模型路由表：数组内每项只需写与父级不同的字段（如 `displayName` / `model` / `effort` / `preset` / `enabled: false`），按顺序故障切换 |
@@ -327,7 +328,8 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `translate.api.apiKey` | — | 接口密钥，`Authorization: Bearer <key>` |
 | `translate.api.timeoutMs` | `30000` | 单次 API 请求超时（毫秒） |
 | `translate.api.retries` | `0` | 单条 API 路由的瞬态故障重试次数（4xx/配额错误不重试；`0` = 不重试，上限 `3`） |
-| `translate.api.cooldownMs` | `180000` | 单条 API 路由失败后的独立冷却时长（毫秒，默认 3 分钟；`0` = 不冷却） |
+| `translate.api.cooldownMs` | `180000` | 单条 API 路由失败后的独立冷却时长（毫秒，默认 3 分钟；`0` = 关闭冷却） |
+| `translate.api.timeoutCooldownMs` | `30000` | 单条 API 路由偶发超时后的独立短冷却时长（毫秒，留空自动取 `min(cooldownMs, 30000)`，上限不超过 `cooldownMs`）；`0` = 超时不冷却 |
 | `translate.api.routes` | `[]` | 大模型 API 多模型路由表：可切同端点不同模型，也可配不同 `baseUrl` / `apiKey` / `displayName` 按顺序自动故障切换 |
 | `alert.enabled` | `true` | 是否开启重大事故 QQ 管理员告警（需同时配置 `alert.targets`） |
 | `alert.targets` | `[]` | 接收告警的管理员 QQ 会话列表：私聊写 `"c2c:<openid>"`，群聊写 `"<group_openid>"`（可在 `state.json` 或 `node src/main.js groups` 查看；也兼容单字符串 `alert.target`） |
@@ -346,9 +348,10 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
     "preset": "agy",                      // agy / claude / codex / gemini / custom
     "command": "agy",                     // 可执行文件名或绝对路径
     "outputFormat": "json",               // json / text
-    "timeoutMs": 60000,
+    "timeoutMs": 90000,
     "retries": 1,                         // 代理瞬断/静默认证偶发失败时自动重试（配额耗尽不重试）
     "cooldownMs": 180000,                 // 单条路由独立冷却，不阻塞其它备用模型
+    "timeoutCooldownMs": 30000,           // 偶发超时仅短冷却 30 秒，避免连累后续推文
     "useProxy": true,                     // 自动继承 net.proxy 到子进程环境变量
     "proxy": "",                          // 留空则按 useProxy 决定
     "routes": [
@@ -370,6 +373,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
     "timeoutMs": 30000,
     "retries": 0,
     "cooldownMs": 180000,
+    "timeoutCooldownMs": 30000,
     "routes": [
       {
         "displayName": "备用API模型A",     // CLI 全部不可用时按顺序走 API 路由表
@@ -396,7 +400,7 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
     { "type": "api", "displayName": "主力API", "model": "api-model-a" },
     { "type": "cli", "displayName": "兜底CLI", "model": "cli-model-b", "effort": "low" }
   ],
-  "cli": { "preset": "agy", "command": "agy", "timeoutMs": 60000, "cooldownMs": 180000 },
+  "cli": { "preset": "agy", "command": "agy", "timeoutMs": 90000, "cooldownMs": 180000, "timeoutCooldownMs": 30000 },
   "api": { "baseUrl": "https://api.example.com/v1", "apiKey": "sk-xxxxxxxx", "timeoutMs": 30000 }
 }
 ```
@@ -642,7 +646,7 @@ Gateway(WS)                    Poller                       QQ OpenAPI
 ### 测试与调试技巧
 
 ```bash
-node test/pipeline.test.js          # 95 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、告警、端到端
+node test/pipeline.test.js          # 97 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、告警、端到端
 node src/main.js once --dry-run     # 真跑一轮但只打印，改样式时最常用
 node src/main.js xprobe             # 只验证 X 侧
 ```
@@ -922,7 +926,7 @@ fxtwitter 给的链接本身就带 `name=orig`，但走 GraphQL 兜底时拿到�
 | 视频没发或变糊 | 看日志里的 `视频选档：1280x720 @2176kbps ≈ 7.8MB（上限 30MB）`。想换更高画质就调大 `maxVideoMB`，但超过 30MB 会变成文件；若卡片提示「因 N 小时内已转发过此视频而不再重复发送」，则是命中了 `forward.videoDedupeHours` 去重（设 `0` 可关闭）；超出 `forward.maxVideos` 的段数也不会转发 |
 | 卡片里没有引用块 | 引用推文获取失败（X 限流或推文已删），日志会有 `准备引用推文失败` |
 | 配了 Agent CLI / 大模型翻译，卡片却降级了 | 看日志里的 `Agent CLI 翻译失败，降级到大模型 API：…` 或 `大模型翻译失败，回退到 X 自动翻译：…`。CLI 常见问题是未登录（先在终端启动一次 `agy` 登录）、命令不在 PATH 或代理未通；API 则检查 `baseUrl` / `model` / `apiKey` |
-| 翻译很慢或超时 | CLI 调大 `translate.cli.timeoutMs`（默认 60s；失败后默认冷却 3 分钟 `cooldownMs` 直接走降级），API 调大 `translate.api.timeoutMs`（默认 30s）。超时会自动走降级，不会卡住推送 |
+| 翻译很慢或超时 | CLI 调大 `translate.cli.timeoutMs`（默认 90s；偶发超时默认仅短冷却 30s `timeoutCooldownMs`，其它错误冷却 3 分钟 `cooldownMs`），API 调大 `translate.api.timeoutMs`（默认 30s）。超时会自动走降级，不会卡住推送 |
 | 重复推送 | 转推的转帖 id 与原推 id 已双向标记；若第二条卡片页脚带有「编辑于」，说明是蓝标作者编辑了原推生成新版本（并非发重）；若仍异常重复，检查 `state.json` 是否被外部改写 |
 | `/订阅` 没反应 | 看日志有没有 `收到指令`；没有则是网关事件没进来（intents / 机器人能力） |
 | 私聊发指令没反应 | 机器人后台没开「单聊」能力；看日志有没有 `C2C_MESSAGE_CREATE` |

@@ -61,9 +61,10 @@
       "effort": "",
       "args": [],
       "outputFormat": "json",
-      "timeoutMs": 60000,
+      "timeoutMs": 90000,
       "retries": 1,
       "cooldownMs": 180000,
+      "timeoutCooldownMs": 30000,
       "useProxy": true,
       "proxy": "",
       "routes": []
@@ -76,6 +77,7 @@
       "timeoutMs": 30000,
       "retries": 0,
       "cooldownMs": 180000,
+      "timeoutCooldownMs": 30000,
       "routes": []
     }
   },

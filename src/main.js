@@ -100,9 +100,10 @@ const DEFAULTS = {
       effort: '',
       args: [],
       outputFormat: 'json',
-      timeoutMs: 60000,
+      timeoutMs: 90000,
       retries: 1,
       cooldownMs: 180000,
+      timeoutCooldownMs: null,
       useProxy: true,
       proxy: '',
       routes: [],
@@ -115,6 +116,7 @@ const DEFAULTS = {
       timeoutMs: 30000,
       retries: 0,
       cooldownMs: 180000,
+      timeoutCooldownMs: null,
       routes: [],
     },
   },
@@ -133,7 +135,14 @@ const DEFAULTS = {
 function mergeConfig(base, override) {
   const out = Array.isArray(base) ? [...base] : { ...base };
   for (const [key, value] of Object.entries(override || {})) {
-    if (value && typeof value === 'object' && !Array.isArray(value) && typeof base[key] === 'object') {
+    if (
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value) &&
+      base[key] &&
+      typeof base[key] === 'object' &&
+      !Array.isArray(base[key])
+    ) {
       out[key] = mergeConfig(base[key], value);
     } else if (value !== undefined) {
       out[key] = value;

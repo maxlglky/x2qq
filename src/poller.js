@@ -293,6 +293,7 @@ export class Poller {
           this.logger.debug?.(`模型路由 [${tag}] 冷却中（剩余 ${leftSec}s），跳过并${nextDesc}`);
           continue;
         }
+        if (until > 0) this.routeCooldowns.delete(route.key);
         try {
           const out =
             route.type === 'cli'
@@ -317,7 +318,8 @@ export class Poller {
           lastRouteErr = err;
           const cdMs = computeRouteCooldownMs(route, err);
           if (cdMs > 0) this.routeCooldowns.set(route.key, Date.now() + cdMs);
-          const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.round(cdMs / 1000)}s` : '';
+          else this.routeCooldowns.delete(route.key);
+          const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.ceil(cdMs / 1000)}s` : '';
           const nextDesc = nextRoute ? `切换到 [${routeTag(nextRoute)}]` : '回退到 X 自动翻译';
           this.logger.warn(`模型路由 [${tag}] 翻译失败，${nextDesc}${cdNote}：${err.message}`);
         }
@@ -1327,6 +1329,7 @@ export class Poller {
         this.logger.debug?.(`模型路由 [${tag}] 冷却中（剩余 ${leftSec}s），推广判定跳过并${nextDesc}`);
         continue;
       }
+      if (until > 0) this.routeCooldowns.delete(route.key);
       try {
         const res =
           route.type === 'cli'
@@ -1349,7 +1352,8 @@ export class Poller {
         lastErr = err;
         const cdMs = computeRouteCooldownMs(route, err);
         if (cdMs > 0) this.routeCooldowns.set(route.key, Date.now() + cdMs);
-        const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.round(cdMs / 1000)}s` : '';
+        else this.routeCooldowns.delete(route.key);
+        const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.ceil(cdMs / 1000)}s` : '';
         if (nextRoute) {
           this.logger.warn(
             `模型路由 [${tag}] 推广判定失败，切换到 [${routeTag(nextRoute)}]${cdNote}：${err.message}`,

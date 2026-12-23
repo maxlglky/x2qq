@@ -24,8 +24,66 @@ const SYSTEM_PROMPT = [
 
 const CLI_PRESETS = new Set(['agy', 'claude', 'codex', 'gemini', 'custom']);
 const CLI_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
-const DEFAULT_COOLDOWN_MS = 180000;
+const DEFAULT_CLI_TIMEOUT_MS = 90_000;
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+const DEFAULT_COOLDOWN_MS = 180_000;
+const DEFAULT_TIMEOUT_COOLDOWN_MS = 30_000;
 const QUOTA_COOLDOWN_CAP_MS = 30 * 60_000;
+const AGY_MODEL_EFFORT_SUFFIX_RE =
+  /(?:[^\s-]-(?:none|low|medium|high|xhigh|max)|\S\s*\(\s*(?:none|low|medium|high|xhigh|max)\s*\))$/i;
+const TIMEOUT_CODE_RE =
+  /^(?:ETIMEDOUT|ESOCKETTIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT)$/i;
+const TIMEOUT_HTTP_RE = /\bHTTP\s+(?:408|504|524)\b/i;
+const NON_TIMEOUT_HTTP_RE = /\bHTTP\s+4(?!08\b)\d{2}\b/i;
+const NON_TIMEOUT_ERR_RE =
+  /invalid_api_key|model_not_found|insufficient_quota|RESOURCE_EXHAUSTED|Third-party quota|\bquota\b|unknown\s+(?:flag|option|model)|unrecognized\s+(?:flag|option)|flag provided but not defined|invalid\s+(?:flag|option|argument|parameter|field|model)|is not supported for model|找不到 Agent CLI 命令|配置不全|不支持的 Agent CLI 预设|需要登录|交互式 OAuth/i;
+const TIMEOUT_ERR_RE =
+  /调用超时|请求超时|连接超时|响应超时|等待超时|超时[（(]\d+s[）)]|\btimed?\s*out\b|\btimeout\b|TimeoutError|ReadTimeout|ConnectTimeout|SocketTimeout|deadline exceeded|\bETIMEDOUT\b|\bESOCKETTIMEDOUT\b|\bUND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT\b|\bAbortError\b/i;
+
+/** 判断 agy 模型名本身是否已自带思考档位后缀（例如 gemini-helium-low / Gemini Helium (Low)）。 */
+export function agyModelIncludesEffort(model) {
+  return AGY_MODEL_EFFORT_SUFFIX_RE.test(String(model || '').trim());
+}
+
+/** 判断错误是否属于单次调用/请求超时，用于对偶发超时应用更短的独立冷却时长。 */
+export function isTimeoutError(err) {
+  if (!err) return false;
+  if (typeof err === 'string') {
+    if (NON_TIMEOUT_HTTP_RE.test(err) || NON_TIMEOUT_ERR_RE.test(err)) return false;
+    return TIMEOUT_HTTP_RE.test(err) || TIMEOUT_ERR_RE.test(err);
+  }
+  if (typeof err !== 'object') return false;
+
+  const seen = new Set();
+  const messages = [];
+  let hasTimeoutSignal = false;
+  let cur = err;
+  for (let depth = 0; cur && depth < 5; depth += 1) {
+    if (typeof cur === 'string') {
+      messages.push(cur);
+      break;
+    }
+    if (typeof cur !== 'object' || seen.has(cur)) break;
+    seen.add(cur);
+
+    const status = Number(cur.status ?? cur.statusCode);
+    if (status >= 400 && status < 500 && status !== 408) return false;
+    if (status === 408 || status === 504 || status === 524) hasTimeoutSignal = true;
+
+    const code = String(cur.code || '');
+    if (TIMEOUT_CODE_RE.test(code)) hasTimeoutSignal = true;
+    if (cur.name === 'AbortError' || cur.name === 'TimeoutError') hasTimeoutSignal = true;
+
+    if (typeof cur.message === 'string' && cur.message) {
+      messages.push(cur.message);
+    }
+    cur = cur.cause;
+  }
+  const msg = messages.join('\n');
+  if (msg && (NON_TIMEOUT_HTTP_RE.test(msg) || NON_TIMEOUT_ERR_RE.test(msg))) return false;
+  if (hasTimeoutSignal) return true;
+  return Boolean(msg && (TIMEOUT_HTTP_RE.test(msg) || TIMEOUT_ERR_RE.test(msg)));
+}
 
 function normalizeCliPreset(preset) {
   const p = String(preset || 'agy')
@@ -47,14 +105,26 @@ function normalizeCliOutputFormat(fmt, preset) {
 }
 
 function parseNonNegInt(raw, fallback, max = Infinity) {
-  if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
   const n = Math.floor(Number(raw));
   if (!Number.isFinite(n) || n < 0) return fallback;
   return Math.min(n, max);
 }
 
+function parseOptionalNonNegInt(raw, fallback = null, max = Infinity) {
+  return parseNonNegInt(raw, fallback, max);
+}
+
+function resolveChildTimeoutCooldownMs(rawVal, baseVal) {
+  if (rawVal === undefined) return baseVal;
+  if (rawVal === null || (typeof rawVal === 'string' && rawVal.trim() === '')) return null;
+  return parseOptionalNonNegInt(rawVal, baseVal);
+}
+
 function parsePositiveNumber(raw, fallback) {
-  if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return fallback;
+  if (typeof raw === 'string' && raw.trim() === '') return fallback;
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
@@ -75,9 +145,10 @@ function normalizeBaseCli(cli = {}) {
     effort: String(cli.effort || '').trim(),
     args: Array.isArray(cli.args) ? cli.args.map((a) => String(a)) : [],
     outputFormat: normalizeCliOutputFormat(cli.outputFormat, preset),
-    timeoutMs: parsePositiveNumber(cli.timeoutMs, 60000),
+    timeoutMs: parsePositiveNumber(cli.timeoutMs, DEFAULT_CLI_TIMEOUT_MS),
     retries: parseNonNegInt(cli.retries, 1, 3),
     cooldownMs: parseNonNegInt(cli.cooldownMs, DEFAULT_COOLDOWN_MS),
+    timeoutCooldownMs: parseOptionalNonNegInt(cli.timeoutCooldownMs, null),
     useProxy: cli.useProxy !== false,
     proxy: String(cli.proxy || '').trim(),
   };
@@ -89,9 +160,10 @@ function normalizeBaseApi(api = {}) {
     model: String(api.model || '').trim(),
     baseUrl: String(api.baseUrl || '').trim(),
     apiKey: String(api.apiKey || '').trim(),
-    timeoutMs: parsePositiveNumber(api.timeoutMs, 30000),
+    timeoutMs: parsePositiveNumber(api.timeoutMs, DEFAULT_API_TIMEOUT_MS),
     retries: parseNonNegInt(api.retries, 0, 3),
     cooldownMs: parseNonNegInt(api.cooldownMs, DEFAULT_COOLDOWN_MS),
+    timeoutCooldownMs: parseOptionalNonNegInt(api.timeoutCooldownMs, null),
   };
 }
 
@@ -128,7 +200,11 @@ function normalizeCliRoute(item, base) {
         ? ''
         : base.displayName;
 
-  const effort = raw.effort !== undefined ? String(raw.effort || '').trim() : base.effort;
+  const supportsEffort = preset === 'agy' || preset === 'claude';
+  const rawEffort =
+    raw.effort !== undefined ? String(raw.effort || '').trim() : presetChanged ? '' : base.effort;
+  // 仅 agy / claude 预设支持 --effort；且 agy 模型名已带思考档位后缀（如 gemini-helium-low）时忽略冗余 effort，避免弱网本地校验报错
+  const effort = !supportsEffort || (preset === 'agy' && agyModelIncludesEffort(model)) ? '' : rawEffort;
   const args = Array.isArray(raw.args)
     ? raw.args.map((a) => String(a))
     : presetChanged
@@ -139,6 +215,7 @@ function normalizeCliRoute(item, base) {
   const retries = raw.retries !== undefined ? parseNonNegInt(raw.retries, base.retries, 3) : base.retries;
   const cooldownMs =
     raw.cooldownMs !== undefined ? parseNonNegInt(raw.cooldownMs, base.cooldownMs) : base.cooldownMs;
+  const timeoutCooldownMs = resolveChildTimeoutCooldownMs(raw.timeoutCooldownMs, base.timeoutCooldownMs);
   const useProxy = raw.useProxy !== undefined ? raw.useProxy !== false : base.useProxy;
   const proxy = raw.proxy !== undefined ? String(raw.proxy || '').trim() : base.proxy;
 
@@ -158,6 +235,7 @@ function normalizeCliRoute(item, base) {
     timeoutMs,
     retries,
     cooldownMs,
+    timeoutCooldownMs,
     useProxy,
     proxy,
   };
@@ -185,6 +263,7 @@ function normalizeApiRoute(item, base) {
   const retries = raw.retries !== undefined ? parseNonNegInt(raw.retries, base.retries, 3) : base.retries;
   const cooldownMs =
     raw.cooldownMs !== undefined ? parseNonNegInt(raw.cooldownMs, base.cooldownMs) : base.cooldownMs;
+  const timeoutCooldownMs = resolveChildTimeoutCooldownMs(raw.timeoutCooldownMs, base.timeoutCooldownMs);
 
   const label = displayName || model || 'AI';
   const key = `api:${baseUrl.replace(/\/+$/, '')}:${model}:${keyFingerprint(apiKey)}`;
@@ -199,6 +278,7 @@ function normalizeApiRoute(item, base) {
     timeoutMs,
     retries,
     cooldownMs,
+    timeoutCooldownMs,
   };
 }
 
@@ -371,14 +451,21 @@ export function parseQuotaResetMs(err) {
  * 计算单条路由失败后的冷却时长：
  * - 显式配了 cooldownMs = 0 时关闭冷却；
  * - 错误带配额重置提示（如 Resets in 78h...）时适当拉长冷却，但上限封顶 30 分钟，
- *   既避免高频反复撞墙，也能在升级配额或提前恢复时自动切回主力模型。
+ *   既避免高频反复撞墙，也能在升级配额或提前恢复时自动切回主力模型；
+ * - 偶发超时（如晚高峰 CLI/API 超时）默认使用更短的冷却时长（timeoutCooldownMs，默认 min(cooldownMs, 30s)，
+ *   显式配置也不超过 cooldownMs），避免单次抖动连累后续几分钟的新推文；显式配 timeoutCooldownMs = 0 可关闭超时冷却。
  */
 export function computeRouteCooldownMs(route, err) {
-  const base = Number(route?.cooldownMs ?? DEFAULT_COOLDOWN_MS);
-  if (!Number.isFinite(base) || base <= 0) return 0;
+  const base = parseNonNegInt(route?.cooldownMs, DEFAULT_COOLDOWN_MS);
+  if (base <= 0) return 0;
   const resetMs = parseQuotaResetMs(err);
   if (resetMs > 0) {
     return Math.max(base, Math.min(resetMs, QUOTA_COOLDOWN_CAP_MS));
+  }
+  if (isTimeoutError(err)) {
+    const explicitTimeoutCd = parseOptionalNonNegInt(route?.timeoutCooldownMs, null);
+    const timeoutCd = explicitTimeoutCd !== null ? explicitTimeoutCd : DEFAULT_TIMEOUT_COOLDOWN_MS;
+    return Math.min(base, timeoutCd);
   }
   return base;
 }
@@ -416,13 +503,17 @@ export function buildCliInvocation(prompt, cliCfg = {}) {
   const effort = String(cliCfg.effort || '').trim();
   const extraArgs = Array.isArray(cliCfg.args) ? cliCfg.args.map((a) => String(a)) : [];
   const outputFormat = normalizeCliOutputFormat(cliCfg.outputFormat, preset);
-  const timeoutSec = Math.max(1, Math.ceil((Number(cliCfg.timeoutMs) || 60000) / 1000));
+  const timeoutSec = Math.max(
+    1,
+    Math.ceil(parsePositiveNumber(cliCfg.timeoutMs, DEFAULT_CLI_TIMEOUT_MS) / 1000),
+  );
 
   switch (preset) {
     case 'agy': {
       const args = [];
       if (model) args.push('--model', model);
-      if (effort) args.push('--effort', effort);
+      // agy 模型名已含思考档位后缀（如 gemini-helium-low）时不再重复传 --effort，避免弱网本地校验报错
+      if (effort && !agyModelIncludesEffort(model)) args.push('--effort', effort);
       args.push('--disable-slash-commands');
       if (outputFormat) args.push('--output-format', outputFormat);
       args.push('--print-timeout', `${timeoutSec}s`);
@@ -545,7 +636,7 @@ const INTERACTIVE_AUTH_RE =
  */
 export async function execAgentCli(prompt, cliCfg = {}, { netProxy = '' } = {}) {
   const { command, args, stdin } = buildCliInvocation(prompt, cliCfg);
-  const timeoutMs = Number(cliCfg.timeoutMs) > 0 ? Number(cliCfg.timeoutMs) : 60000;
+  const timeoutMs = parsePositiveNumber(cliCfg.timeoutMs, DEFAULT_CLI_TIMEOUT_MS);
   const outputFormat = normalizeCliOutputFormat(cliCfg.outputFormat, normalizeCliPreset(cliCfg.preset));
 
   let workdir = join(tmpdir(), 'x2qq-agent-cli');
