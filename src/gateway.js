@@ -26,14 +26,29 @@ const STABLE_SESSION_MS = 5 * 60_000;
  * - GROUP_AT_MESSAGE_CREATE：群成员 @ 了机器人
  */
 export class GroupWatcher {
-  constructor({ cfg, logger, getToken, onAdd, onRemove, onReady, onMessage }) {
+  constructor({
+    cfg,
+    logger,
+    getToken,
+    onAdd,
+    onRemove,
+    onReady,
+    onStable,
+    onMessage,
+    onDisconnect,
+    stableSessionMs = STABLE_SESSION_MS,
+  }) {
     this.cfg = cfg;
     this.logger = logger;
     this.getToken = getToken;
     this.onAdd = onAdd || (() => {});
     this.onRemove = onRemove || (() => {});
     this.onReady = onReady || (() => {});
+    this.onStable = onStable || null;
     this.onMessage = onMessage || (() => {});
+    this.onDisconnect = onDisconnect || null;
+    this.stableSessionMs = Math.max(0, Number(stableSessionMs) || 0);
+    this._lastSessionStabilized = false;
     this.ws = null;
     this.stopped = false;
   }
@@ -57,21 +72,29 @@ export class GroupWatcher {
   }
 
   async run() {
-    let attempt = 0;
+    let failStreak = 0;
     while (!this.stopped) {
-      const startedAt = Date.now();
+      let lastErr = null;
+      this._lastSessionStabilized = false;
       try {
         await this.connectOnce();
       } catch (err) {
         if (this.stopped) break;
+        lastErr = err;
         this.logger.warn(`群事件监听中断：${err.message}`);
       }
       if (this.stopped) break;
-      // 只有「连上之后稳定跑了一段时间」才把退避清零。
-      // 以前 connectOnce 一返回就清零，遇到「连上立刻被踢」会在 1s 间隔里反复重连。
-      if (Date.now() - startedAt >= STABLE_SESSION_MS) attempt = 0;
-      attempt = Math.min(attempt + 1, 6);
-      await sleep(Math.min(30_000, 1000 * 2 ** (attempt - 1)));
+      // 只有「READY/RESUMED 后稳定维持满 stableSessionMs」才把退避与连续失败计数清零，
+      // 与 onStable 保持严格一致，避免「连上立刻被踢」反复刷告警与恢复通知。
+      if (this._lastSessionStabilized) failStreak = 0;
+      failStreak += 1;
+      if (lastErr && this.onDisconnect) {
+        Promise.resolve()
+          .then(() => this.onDisconnect(failStreak, lastErr))
+          .catch(() => {});
+      }
+      const backoffStep = Math.min(failStreak, 6);
+      await sleep(Math.min(30_000, 1000 * 2 ** (backoffStep - 1)));
     }
   }
 
@@ -90,6 +113,7 @@ export class GroupWatcher {
       this.ws = ws;
       let seq = null;
       let heartbeatTimer = null;
+      let stableTimer = null;
       let awaitingAck = false;
       let ready = false;
       let settled = false;
@@ -98,6 +122,7 @@ export class GroupWatcher {
         if (settled) return;
         settled = true;
         if (heartbeatTimer) clearInterval(heartbeatTimer);
+        if (stableTimer) clearTimeout(stableTimer);
         clearTimeout(handshakeTimer);
         try {
           ws.close();
@@ -173,7 +198,20 @@ export class GroupWatcher {
             break;
           case OP.DISPATCH:
             this.handleDispatch(payload, () => {
+              if (ready) return;
               ready = true;
+              clearTimeout(handshakeTimer);
+              const markStable = () => {
+                if (settled || this.stopped) return;
+                this._lastSessionStabilized = true;
+                if (this.onStable) {
+                  Promise.resolve()
+                    .then(() => this.onStable())
+                    .catch(() => {});
+                }
+              };
+              if (this.stableSessionMs <= 0) markStable();
+              else stableTimer = setTimeout(markStable, this.stableSessionMs);
             });
             break;
           default:
@@ -199,11 +237,16 @@ export class GroupWatcher {
       case 'READY':
         markReady();
         this.logger.info(`群事件监听已就绪（session=${d.session_id || '-'}）`);
-        this.onReady();
+        Promise.resolve()
+          .then(() => this.onReady())
+          .catch((err) => this.logger.warn(`处理网关就绪回调失败：${err.message}`));
         break;
       case 'RESUMED':
         markReady();
         this.logger.info('群事件监听已恢复');
+        Promise.resolve()
+          .then(() => this.onReady())
+          .catch((err) => this.logger.warn(`处理网关恢复回调失败：${err.message}`));
         break;
       case 'GROUP_ADD_ROBOT':
         if (!d.group_openid) break;

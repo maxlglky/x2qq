@@ -79,6 +79,14 @@
       "routes": []
     }
   },
+  "alert": {
+    "enabled": true,
+    "targets": [],
+    "cooldownMinutes": 60,
+    "fetchFailThreshold": 3,
+    "gatewayFailThreshold": 5,
+    "notifyRecovery": true
+  },
   "commands": {
     "enable": [
       "订阅",

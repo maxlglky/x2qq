@@ -21,8 +21,9 @@ import { request } from './http.js';
 import { Poller } from './poller.js';
 import { QQClient } from './qq.js';
 import { Store } from './store.js';
+import { AdminAlerter } from './alert.js';
 import { formatRouteChain, translateConfig } from './translate.js';
-import { createLogger, readJson, targetLabel, truncate } from './util.js';
+import { createLogger, readJson, sleep, targetLabel, truncate } from './util.js';
 import { XCookieClient, extractTimelineItems } from './xgraphql.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -117,6 +118,15 @@ const DEFAULTS = {
       routes: [],
     },
   },
+  // 重大事故管理员 QQ 告警：targets 配管理员私聊（c2c:<openid>）或告警群 openid；留空即关闭
+  alert: {
+    enabled: true,
+    targets: [],
+    cooldownMinutes: 60,
+    fetchFailThreshold: 3,
+    gatewayFailThreshold: 5,
+    notifyRecovery: true,
+  },
   commands: DEFAULT_COMMANDS,
 };
 
@@ -183,8 +193,9 @@ async function buildContext() {
   if (migrated) await store.save();
 
   const qq = new QQClient(cfg, logger);
-  const poller = new Poller({ cfg, qq, store, logger, request });
-  return { cfg, logger, store, qq, poller };
+  const alerter = new AdminAlerter({ cfg, qq, logger });
+  const poller = new Poller({ cfg, qq, store, logger, request, alerter });
+  return { cfg, logger, store, qq, poller, alerter };
 }
 
 function printGroups(store, logger) {
@@ -256,8 +267,8 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     if (accountKey) {
       account = resolveAccount(cfg.accounts, accountKey);
       if (!account) {
-        const keys = (cfg.accounts || []).map((a) => a.key).join(' / ');
-        await qq.sendGroupReply(openid, `找不到账号「${accountKey}」。可用：${keys}`, msgId, 1);
+        const keys = (cfg.accounts || []).map((a) => a.key).join('、');
+        await qq.sendGroupReply(openid, `⚠️ 找不到账号「${accountKey}」\n可用账号：${keys}`, msgId, 1);
         return;
       }
     }
@@ -268,7 +279,7 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     if (!candidates.length) {
       await qq.sendGroupReply(
         openid,
-        '本会话还没有订阅任何账号。先发 /订阅 <账号>，或者用 /最新 <账号> 指定一个。',
+        '⚠️ 本会话还没订阅任何账号，请先发「/订阅 <账号>」或使用「/最新 <账号>」',
         msgId,
         1,
       );
@@ -285,7 +296,7 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     }
 
     if (!latestPick) {
-      await qq.sendGroupReply(openid, '暂时没抓到推文，稍后再试。', msgId, 1);
+      await qq.sendGroupReply(openid, 'ℹ️ 暂未抓取到推文，请稍后再试', msgId, 1);
       return;
     }
 
@@ -295,7 +306,7 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     if (r?.errors?.length) logger.warn(`/最新 部分失败：${r.errors.join('；')}`);
     if (!r?.text) {
       await qq
-        .sendGroupReply(openid, `拉取最新推文发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
+        .sendGroupReply(openid, `❌ 最新推文发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
         .catch(() => {});
     }
     logger.info(
@@ -304,7 +315,7 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
   } catch (err) {
     logger.warn(`拉取最新推文失败：${err.message}`);
     try {
-      await qq.sendGroupReply(openid, `拉取失败：${err.message}`, msgId, 1);
+      await qq.sendGroupReply(openid, `❌ 拉取最新推文失败：${err.message}`, msgId, 1);
     } catch {
       /* ignore */
     }
@@ -323,7 +334,7 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     await qq
       .sendGroupReply(
         openid,
-        '用法：/转推 <推文id>\n例：/转推 2115790539924918461\n推文 id 就是链接里 status/ 后面那串数字。',
+        'ℹ️ 用法：/转推 <推文 ID 或链接>\n示例：/转推 2115790539924918461\n说明：推文 ID 即链接中 status/ 后的数字',
         msgId,
         1,
       )
@@ -335,14 +346,14 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     const detail = await fetchTweetDetail(id);
     if (!detail) {
       await qq
-        .sendGroupReply(openid, `没取到 id=${id} 的推文，可能已删除，或者 id 抄错了。`, msgId, 1)
+        .sendGroupReply(openid, `⚠️ 未获取到推文（ID：${id}），可能已删除或 ID 有误`, msgId, 1)
         .catch(() => {});
       return;
     }
 
     const accounts = cfg.accounts || [];
     if (!accounts.length) {
-      await qq.sendGroupReply(openid, 'config.json 里还没有配置任何账号。', msgId, 1).catch(() => {});
+      await qq.sendGroupReply(openid, '⚠️ 尚未配置任何 X 账号，请先检查配置文件', msgId, 1).catch(() => {});
       return;
     }
 
@@ -398,14 +409,14 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     if (r?.errors?.length) logger.warn(`/转推 部分失败：${r.errors.join('；')}`);
     if (!r?.text) {
       await qq
-        .sendGroupReply(openid, `转推发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
+        .sendGroupReply(openid, `❌ 转推发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
         .catch(() => {});
     }
     logger.info(`${targetLabel(openid)} 手动转推 ${id}（${account.handle || account.key}）`);
   } catch (err) {
     logger.warn(`手动转推失败：${err.message}`);
     try {
-      await qq.sendGroupReply(openid, `转推失败：${err.message}`, msgId, 1);
+      await qq.sendGroupReply(openid, `❌ 转推失败：${err.message}`, msgId, 1);
     } catch {
       /* ignore */
     }
@@ -413,7 +424,7 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
 }
 
 /** 建群事件监听：入群只登记，@ 机器人发指令才开启推送。 */
-function createWatcher({ cfg, logger, store, qq, poller }) {
+function createWatcher({ cfg, logger, store, qq, poller, alerter }) {
   const commands = cfg.commands || {};
   const enableWords = commands.enable || [];
   const disableWords = commands.disable || [];
@@ -424,6 +435,28 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
     cfg,
     logger,
     getToken: () => qq.token(),
+    onStable: () => {
+      alerter
+        ?.resolve('gateway_disconnected', {
+          title: 'QQ 网关事件监听已恢复',
+          detail: '群/私聊指令监听已恢复稳定连接',
+        })
+        .catch(() => {});
+    },
+    onDisconnect: (streak, err) => {
+      if (alerter && streak >= alerter.config.gatewayFailThreshold) {
+        alerter
+          .notify('gateway_disconnected', {
+            title: 'QQ 网关监听持续中断',
+            lines: [
+              `连续中断：${streak} 次`,
+              `原因：${err.message}`,
+              '说明：聊天指令暂不可用，后台仍会继续重连',
+            ],
+          })
+          .catch(() => {});
+      }
+    },
     onAdd: async (openid, meta) => {
       const added = store.addGroup(openid, { ...meta, enabled: false });
       await store.save();
@@ -458,7 +491,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         let replyText;
         if (bulk) {
           if (!subs.length) {
-            replyText = `⚠️ 本会话还没订阅任何账号，先发 /订阅 <账号>，再用 /${verb} ${toggle}`;
+            replyText = `⚠️ 本会话还没订阅任何账号，请先发「/订阅 <账号>」，再使用「/${verb} ${toggle}」`;
           } else {
             for (const key of subs) store.setItemFlag(openid, key, kind, wantOn);
             await store.save();
@@ -512,8 +545,8 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           const tConf = translateConfig(cfg);
           const providerDesc = formatRouteChain(tConf);
           replyText = wantOn
-            ? `✅ 已开启翻译：之后推送的推文会按以下路由处理：${providerDesc}。`
-            : '🔕 已关闭翻译：之后推送的推文保留原文。';
+            ? `✅ 已开启翻译，当前路由：${providerDesc}`
+            : '🔕 已关闭翻译，之后推送的推文将保留原文';
           logger.info(`${targetLabel(openid)} 翻译开关 → ${wantOn ? '开' : '关'}`);
         } else {
           const here = String(openid).startsWith('c2c:') ? '本会话' : '本群';
@@ -541,14 +574,14 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           store.setPromo(openid, wantOn);
           await store.save();
           replyText = wantOn
-            ? '✅ 已开启推广内容转发：之后不再做推广判定，所有新推都会推。'
-            : '🔕 已关闭推广内容转发：新推会先让大模型判断，是推广内容就不推。\n（需要 translate.provider = cli / api / auto，否则判定会跳过）';
+            ? '✅ 已开启推广内容转发，之后不再过滤推广推文'
+            : '🔕 已关闭推广内容转发，之后推送前会先进行推广判定\n提示：需配置 translate.provider 为 cli / api / auto，否则自动跳过判定';
           logger.info(`${targetLabel(openid)} 推广转发 → ${wantOn ? '开' : '关'}`);
         } else {
           const here = String(openid).startsWith('c2c:') ? '本会话' : '本群';
           replyText = store.isPromoOn(openid)
-            ? `ℹ️ ${here}推广内容转发：开（照常转发；发「/推广 关」改为过滤推广）`
-            : `ℹ️ ${here}推广内容转发：关（先让大模型判断，推广不发；发「/推广 开」恢复）`;
+            ? `ℹ️ ${here}推广内容转发：已开启（照常转发；发「/推广 关」开启过滤）`
+            : `ℹ️ ${here}推广内容转发：已关闭（自动过滤推广；发「/推广 开」恢复转发）`;
         }
         if (commands.reply !== false && msg.msgId) {
           qq.sendGroupReply(openid, replyText, msg.msgId).catch((err) =>
@@ -620,7 +653,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           .join('\n');
         await store.save();
         if (msg.msgId) {
-          qq.sendGroupReply(openid, `用法：/订阅 <账号>\n${list}`, msg.msgId).catch(() => {});
+          qq.sendGroupReply(openid, `ℹ️ 用法：/${enable ? '订阅' : '退订'} <账号>\n${list}`, msg.msgId).catch(() => {});
         }
         return;
       }
@@ -630,7 +663,7 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
         if (msg.msgId) {
           qq.sendGroupReply(
             openid,
-            `找不到账号「${arg}」\n可用：${accounts.map((a) => a.key).join('、')}`,
+            `⚠️ 找不到账号「${arg}」\n可用账号：${accounts.map((a) => a.key).join('、')}`,
             msg.msgId,
           ).catch(() => {});
         }
@@ -680,17 +713,17 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
           }
           if (needHint) {
             hint =
-              '\n\n⚠️ 本群还没给机器人开启「主动推送消息」，不开的话收不到推文。' +
-              '\n请群主在手机QQ → 本群 → 设置 → 群机器人 → x2qq → 设置权限 → 打开「主动推送消息」。';
+              '\n\n⚠️ 本群尚未给机器人开启「主动推送消息」，开启前无法接收自动推送' +
+              '\n请群主在手机 QQ → 本群 → 设置 → 群机器人 → 该机器人 → 设置权限中开启「主动推送消息」';
           }
         }
         const greetLine = greet
           ? greet.delivered
-            ? `\n📌 已把该账号最新一条推文发到${isC2C ? '这里' : '群里'}。`
-            : '\n📌 最新推文发送失败（见下方权限提示）。'
+            ? `\n📌 已推送该账号最新一条推文到${isC2C ? '这里' : '本群'}`
+            : '\n⚠️ 最新推文暂未送达，请留意下方权限提示或日志'
           : '';
         const text = enable
-          ? `✅ 已订阅 ${account.displayName}\n有新推会发到${isC2C ? '这里' : '本群'}；发「/退订 ${account.key}」可取消。${greetLine}${hint}`
+          ? `✅ 已订阅 ${account.displayName}\n有新推文时会推送到${isC2C ? '这里' : '本群'}；发「/退订 ${account.key}」可取消${greetLine}${hint}`
           : `🔕 已退订 ${account.displayName}`;
         qq.sendGroupReply(openid, text, msg.msgId).catch((err) =>
           logger.warn(`指令回复失败：${err.message}`),
@@ -701,8 +734,8 @@ function createWatcher({ cfg, logger, store, qq, poller }) {
 }
 
 async function cmdWatch() {
-  const { cfg, logger, store, qq, poller } = await buildContext();
-  const watcher = createWatcher({ cfg, logger, store, qq, poller });
+  const { cfg, logger, store, qq, poller, alerter } = await buildContext();
+  const watcher = createWatcher({ cfg, logger, store, qq, poller, alerter });
 
   watcher.start();
   const words = (cfg.commands?.enable || []).join(' / ');
@@ -775,7 +808,7 @@ async function acquireSingleInstance(logger) {
 }
 
 async function cmdRun() {
-  const { cfg, logger, store, qq, poller } = await buildContext();
+  const { cfg, logger, store, qq, poller, alerter } = await buildContext();
 
   const release = await acquireSingleInstance(logger);
   if (!release) return 2;
@@ -784,10 +817,13 @@ async function cmdRun() {
   if (tConf.provider !== 'x') {
     logger.info(`翻译与推广模型路由：${formatRouteChain(tConf)}`);
   }
+  if (alerter.enabled) {
+    logger.info(`管理员告警已启用：${alerter.describe()}`);
+  }
 
   let watcher = null;
   if (cfg.watchGroups) {
-    watcher = createWatcher({ cfg, logger, store, qq, poller });
+    watcher = createWatcher({ cfg, logger, store, qq, poller, alerter });
     watcher.start();
   }
 
@@ -798,6 +834,45 @@ async function cmdRun() {
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+
+  // 未捕获致命异常时尽量先给管理员发一条告警再退出（最多等 5 秒避免卡死）
+  let fatalHandling = false;
+  const handleFatal = async (kind, err) => {
+    if (fatalHandling) return;
+    fatalHandling = true;
+    const msg = err instanceof Error ? err.message : String(err || '未知异常');
+    logger.error(`进程发生未捕获异常（${kind}）：${msg}`);
+    if (err instanceof Error && err.stack) logger.error(err.stack);
+    try {
+      await Promise.race([
+        alerter.notify('fatal_error', {
+          title: `进程发生致命异常（${kind}）`,
+          lines: [`原因：${msg}`, '说明：进程即将退出，若通过 start.cmd 启动将在 5 秒后自动重启'],
+          force: true,
+        }),
+        sleep(5000),
+      ]);
+    } catch {
+      /* ignore */
+    }
+    watcher?.stop();
+    release();
+    process.exit(1);
+  };
+  process.on('uncaughtException', (err) => {
+    handleFatal('uncaughtException', err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.message : String(reason || '未知 Promise 拒绝');
+    logger.error(`未处理的 Promise 异常：${msg}`);
+    if (reason instanceof Error && reason.stack) logger.error(reason.stack);
+    alerter
+      .notify('unhandled_rejection', {
+        title: '进程发生未处理的异步异常',
+        lines: [`原因：${msg}`, '说明：请检查运行日志确认服务状态'],
+      })
+      .catch(() => {});
+  });
 
   // 只对「还没有任何已读记录」的账号做 seed：
   // 全新安装、或刚加的账号，先把存量标记为已读，避免把历史推文当成新推补发。
@@ -1180,6 +1255,31 @@ async function drainMedia(qq, keep, maxRounds = 10) {
   return deleted;
 }
 
+/** 发送一条测试告警，验证管理员 QQ 目标能否正常收到消息。 */
+async function cmdAlertTest() {
+  const { logger, alerter } = await buildContext();
+  if (!alerter.enabled) {
+    logger.error('管理员告警未启用：请在 config.json 中配置 alert.targets（如 ["c2c:<openid>"]）且确保 alert.enabled 不为 false');
+    return 1;
+  }
+  const res = await alerter.notify('manual_test', {
+    title: '管理员告警通道测试',
+    lines: ['说明：这是一条测试告警，重大事故通知通道工作正常'],
+    force: true,
+  });
+  const total = alerter.config.targets.length;
+  if (res.sent === total) {
+    logger.info(`测试告警发送成功（送达 ${res.sent}/${total}）`);
+    return 0;
+  }
+  if (res.sent > 0) {
+    logger.warn(`测试告警部分成功（送达 ${res.sent}/${total}）：${res.errors?.join('；') || '未知错误'}`);
+    return 1;
+  }
+  logger.error(`测试告警发送失败：${res.errors?.join('；') || '未知错误'}`);
+  return 1;
+}
+
 function usage() {
   console.log(`x2qq — 把 X 账号的推文转发到 QQ 群
 
@@ -1195,6 +1295,7 @@ function usage() {
                                      把最新（或指定）一条推文试发到已开启的群
   node src/main.js send-tweet <推文链接> [--group <openid>]
                                      按链接发送单条推文（含多图/视频）
+  node src/main.js alert-test        向已配置的管理员 QQ 会话发送一条测试告警
   node src/main.js run               常驻：监听群 + 轮询推文 + 推送
   node src/main.js groups [add|enable|disable|remove <group_openid>]
 
@@ -1239,6 +1340,9 @@ try {
       break;
     case 'send-tweet':
       code = await cmdSendTweet(rest);
+      break;
+    case 'alert-test':
+      code = await cmdAlertTest();
       break;
     default:
       usage();

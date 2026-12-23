@@ -16,11 +16,13 @@ import {
   classifyPromo,
   classifyPromoWithCli,
   computeRouteCooldownMs,
+  formatRouteChain,
   routeTag,
   translateConfig,
   translateWithApi,
   translateWithCli,
 } from './translate.js';
+import { isAuthCookieError, isMediaQuotaError } from './alert.js';
 import { originalImageUrl, sleep, targetLabel, videoDedupeKey, videoFileName } from './util.js';
 
 /**
@@ -30,13 +32,14 @@ import { originalImageUrl, sleep, targetLabel, videoDedupeKey, videoFileName } f
  * 群在 state.json 里用 accounts: ["yuna", ...] 记录订阅关系。
  */
 export class Poller {
-  constructor({ cfg, qq, store, logger, request, runCli }) {
+  constructor({ cfg, qq, store, logger, request, runCli, alerter = null }) {
     this.cfg = cfg;
     this.qq = qq;
     this.store = store;
     this.logger = logger;
     this.request = request;
     this.runCli = runCli;
+    this.alerter = alerter;
     this.recent = [];
     this.metaByAccount = new Map();
     this.xStateFile = cfg.statePath ? `${cfg.statePath}.xgraphql.json` : null;
@@ -47,6 +50,8 @@ export class Poller {
     // 单条模型路由的独立短时熔断：某条路由配额耗尽、超时或不可用后只冷却该路由，
     // 其它备用路由（如 agy 的备用模型或大模型 API）立即接手，不互相牵连。
     this.routeCooldowns = new Map();
+    // 全部账号连续整轮拉取失败次数（用于聚合判定代理/网络全面中断）
+    this.allFetchFailRounds = 0;
   }
 
   /** 带缓存的 fetchTweetDetail（10 分钟内复用，避免重复请求 fxtwitter）。 */
@@ -271,6 +276,7 @@ export class Poller {
       if (conf.routes.length === 0 && conf.provider === 'api') {
         this.logger.warn('大模型翻译配置不全（需要 baseUrl / apiKey / model），回退到 X 自动翻译');
       }
+      let lastRouteErr = null;
       for (let i = 0; i < conf.routes.length; i += 1) {
         const route = conf.routes[i];
         const nextRoute = conf.routes[i + 1] || null;
@@ -297,15 +303,30 @@ export class Poller {
                 });
           if (out) {
             this.routeCooldowns.delete(route.key);
+            await this.alerter?.resolve('translate_all_failed', {
+              title: '模型路由已恢复',
+              detail: `当前命中：${tag}`,
+            });
             return { text: out, by: route.label };
           }
         } catch (err) {
+          lastRouteErr = err;
           const cdMs = computeRouteCooldownMs(route, err);
           if (cdMs > 0) this.routeCooldowns.set(route.key, Date.now() + cdMs);
           const cdNote = cdMs > 0 ? `，本路由冷却 ${Math.round(cdMs / 1000)}s` : '';
           const nextDesc = nextRoute ? `切换到 [${routeTag(nextRoute)}]` : '回退到 X 自动翻译';
           this.logger.warn(`模型路由 [${tag}] 翻译失败，${nextDesc}${cdNote}：${err.message}`);
         }
+      }
+      if (conf.routes.length > 0 && lastRouteErr) {
+        await this.alerter?.notify('translate_all_failed', {
+          title: '翻译模型路由全部不可用',
+          lines: [
+            `路由：${formatRouteChain(conf)}`,
+            `原因：${lastRouteErr.message}`,
+            '降级：已临时回退到 X 自动翻译',
+          ],
+        });
       }
     }
 
@@ -470,8 +491,13 @@ export class Poller {
     };
     const staggerMs = Math.max(0, (this.cfg.forward.accountStaggerSec ?? 3) * 1000);
     let firstAccount = true;
+    const accounts = this.accounts();
+    const fetchFailed = [];
+    const okLogNames = [];
+    let sawCookieErr = false;
+    const silent = Boolean(options.seed || options.dryRun);
     this.accountFailures ||= new Map();
-    for (const account of this.accounts()) {
+    for (const account of accounts) {
       const label = account.key || account.handle || 'default';
       // 内部（已读记录 / 开关 / 失败计数）一律用 key，日志统一显示 handle，
       // 日志里两种写法混着出现（[flc] 和 [TeamFalconsCS2]）排查时分不清是哪个账号
@@ -482,7 +508,15 @@ export class Poller {
         }
         firstAccount = false;
         const r = await this.tickAccount(account, options);
+        const prevFailTimes = this.accountFailures.get(label) || 0;
         this.accountFailures.delete(label);
+        okLogNames.push(logName);
+        if (!silent && prevFailTimes > 0) {
+          await this.alerter?.resolve(`x_fetch_account:${label}`, {
+            title: `账号 [${logName}] 拉取已恢复`,
+            detail: `此前连续失败 ${prevFailTimes} 轮`,
+          });
+        }
         summary.accounts += 1;
         summary.fetched += r.fetched;
         summary.seeded += r.seeded;
@@ -495,6 +529,7 @@ export class Poller {
         summary.lastError = err.message;
         const times = (this.accountFailures.get(label) || 0) + 1;
         this.accountFailures.set(label, times);
+        fetchFailed.push({ label, logName, times, err });
         // 单次失败多半是代理抖动（已自动重试过），连续失败才算真出问题
         if (times === 1) {
           this.logger.warn(
@@ -502,6 +537,68 @@ export class Poller {
           );
         } else {
           this.logger.error(`[${logName}] 连续 ${times} 轮拉取失败：${err.message}`);
+        }
+        if (!silent && isAuthCookieError(err)) {
+          sawCookieErr = true;
+          await this.alerter?.notify('x_cookie_invalid', {
+            title: 'X Cookie 可能已失效',
+            lines: [
+              `账号：${logName}`,
+              `原因：${err.message}`,
+              '建议：请从浏览器重新复制 auth_token 与 ct0，更新配置中的 net.xCookie',
+            ],
+          });
+        }
+      }
+    }
+
+    if (!silent) {
+      // 仅在本轮无任何账号触发鉴权/Cookie 失败且至少有一个账号成功拉取时才宣告 Cookie 恢复，
+      // 避免部分账号 403、另一账号成功时每轮反复触发「告警 → 恢复」绕过冷却。
+      if (!sawCookieErr && okLogNames.length > 0) {
+        const detail =
+          okLogNames.length === 1
+            ? `[${okLogNames[0]}] 已恢复正常拉取`
+            : `${okLogNames.length} 个账号已恢复正常拉取`;
+        await this.alerter?.resolve('x_cookie_invalid', {
+          title: 'X Cookie 拉取已恢复',
+          detail,
+        });
+      }
+      const threshold = this.alerter?.config?.fetchFailThreshold ?? 3;
+      if (accounts.length > 0 && fetchFailed.length === accounts.length) {
+        this.allFetchFailRounds += 1;
+        if (!sawCookieErr && this.allFetchFailRounds >= threshold) {
+          await this.alerter?.notify('x_fetch_all_failed', {
+            title: '全部账号拉取连续失败',
+            lines: [
+              `范围：全部 ${accounts.length} 个账号`,
+              `连续失败：${this.allFetchFailRounds} 轮`,
+              `原因：${fetchFailed[0].err.message}`,
+              '建议：请检查本地代理连通性、网络状态或 X Cookie',
+            ],
+          });
+        }
+      } else {
+        if (this.allFetchFailRounds > 0) {
+          const prevAll = this.allFetchFailRounds;
+          this.allFetchFailRounds = 0;
+          await this.alerter?.resolve('x_fetch_all_failed', {
+            title: '全部账号拉取已恢复',
+            detail: `此前连续失败 ${prevAll} 轮`,
+          });
+        }
+        for (const item of fetchFailed) {
+          if (!isAuthCookieError(item.err) && item.times >= threshold) {
+            await this.alerter?.notify(`x_fetch_account:${item.label}`, {
+              title: `账号 [${item.logName}] 连续拉取失败`,
+              lines: [
+                `连续失败：${item.times} 轮`,
+                `原因：${item.err.message}`,
+                '建议：请检查该账号状态、网络代理或 X Cookie',
+              ],
+            });
+          }
         }
       }
     }
@@ -785,17 +882,76 @@ export class Poller {
             if (result.videosDeduplicated) mediaNotes.push(`跳过 ${result.videosDeduplicated} 重复视频`);
             const suffix = mediaNotes.length ? `（${mediaNotes.join('，')}）` : '';
             this.logger.info(`[${logName}] 已推送 ${key} → ${targetLabel(group.openid)}${suffix}`);
+            await this.alerter?.resolve(`push_failed:${group.openid}`, {
+              title: '推文转发已恢复',
+              detail: `${targetLabel(group.openid)} 已成功送达 [${logName}] ${key}`,
+            });
+            await this.alerter?.resolve(`push_permission:${group.openid}`, {
+              title: '主动推送权限已恢复',
+              detail: `${targetLabel(group.openid)} 已成功送达 [${logName}] ${key}`,
+            });
+          } else {
+            failed += 1;
+            const errSummary = result.errors.join('；') || '消息未送达';
+            lastError = errSummary;
+            this.logger.error(`[${logName}] 推送 ${key} → ${targetLabel(group.openid)} 失败：${errSummary}`);
+            await this.alerter?.notify(`push_failed:${group.openid}`, {
+              title: '推文转发失败',
+              lines: [
+                `账号：${account.displayName || logName}（@${logName}）`,
+                `目标：${targetLabel(group.openid)}`,
+                `推文：${key}`,
+                `原因：${errSummary}`,
+              ],
+            });
           }
           for (const err of result.errors) {
-            this.logger.warn(`${targetLabel(group.openid)} 部分失败：${err}`);
+            if (result.text) this.logger.warn(`${targetLabel(group.openid)} 部分失败：${err}`);
+            if (isMediaQuotaError(err)) {
+              await this.alerter?.notify('media_quota_full', {
+                title: 'QQ 素材库配额已满（40035007）',
+                lines: [
+                  `目标：${targetLabel(group.openid)}`,
+                  `原因：${err}`,
+                  '建议：运行 node src/main.js media --clean 回收旧素材',
+                ],
+              });
+            }
           }
         } catch (err) {
           failed += 1;
           lastError = err.message;
-          if (err.code === 40034105) {
+          if (Number(err?.code) === 40034105) {
             this.warnPermissionOnce();
+            await this.alerter?.notify(`push_permission:${group.openid}`, {
+              title: '缺少主动推送权限（40034105）',
+              lines: [
+                `目标：${targetLabel(group.openid)}`,
+                `账号：${account.displayName || logName}（@${logName}）`,
+                '建议：请群主在手机 QQ → 群设置 → 群机器人 → 该机器人 → 设置权限中开启「主动推送消息」',
+              ],
+            });
           } else {
             this.logger.error(`[${logName}] 推送 ${key} → ${targetLabel(group.openid)} 失败：${err.message}`);
+            await this.alerter?.notify(`push_failed:${group.openid}`, {
+              title: '推文转发失败',
+              lines: [
+                `账号：${account.displayName || logName}（@${logName}）`,
+                `目标：${targetLabel(group.openid)}`,
+                `推文：${key}`,
+                `原因：${err.message}`,
+              ],
+            });
+            if (isMediaQuotaError(err)) {
+              await this.alerter?.notify('media_quota_full', {
+                title: 'QQ 素材库配额已满（40035007）',
+                lines: [
+                  `目标：${targetLabel(group.openid)}`,
+                  `原因：${err.message}`,
+                  '建议：运行 node src/main.js media --clean 回收旧素材',
+                ],
+              });
+            }
           }
         }
       }
@@ -1094,6 +1250,10 @@ export class Poller {
                 logger: this.logger,
               });
         this.routeCooldowns.delete(route.key);
+        await this.alerter?.resolve('translate_all_failed', {
+          title: '模型路由已恢复',
+          detail: `推广判定命中：${tag}`,
+        });
         return res;
       } catch (err) {
         lastErr = err;
@@ -1110,6 +1270,16 @@ export class Poller {
       }
     }
 
+    if (lastErr) {
+      await this.alerter?.notify('translate_all_failed', {
+        title: '推广判定模型路由全部不可用',
+        lines: [
+          `路由：${formatRouteChain(conf)}`,
+          `原因：${lastErr.message}`,
+          '降级：推广判定已临时跳过，按非推广放行',
+        ],
+      });
+    }
     return lastErr ? { promo: false, error: lastErr.message } : { promo: false, skipped: true };
   }
 
@@ -1148,12 +1318,20 @@ export class Poller {
       const startedAt = Date.now();
       try {
         const summary = await this.tick();
+        await this.alerter?.resolve('poller_loop_error', {
+          title: '轮询主循环已恢复',
+          detail: `本轮正常完成（处理 ${summary.accounts} 个账号）`,
+        });
         this.logger.debug(
           `本轮结束：账号 ${summary.accounts} 个，源内 ${summary.fetched} 条，` +
             `推送 ${summary.sent} 条，失败 ${summary.failed} 条，剩余 ${summary.remaining} 条`,
         );
       } catch (err) {
         this.logger.error(`本轮轮询失败：${err.message}`);
+        await this.alerter?.notify('poller_loop_error', {
+          title: '轮询主循环异常',
+          lines: [`原因：${err.message}`, '说明：下一轮仍会自动重试，请留意运行日志'],
+        });
       }
       const elapsed = Date.now() - startedAt;
       const jitter = jitterMs ? Math.floor(Math.random() * jitterMs) : 0;

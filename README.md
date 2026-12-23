@@ -34,6 +34,7 @@
 - **零依赖**：只用 Node.js 内置模块，clone 下来直接跑，不需要 `npm install`
 - **默认零第三方服务**：用自己账号的 cookie 直连 X 拉推、X 自带翻译，不需要 RSS 服务或付费 API；想用大模型或本地 Agent CLI（如 `agy` / `claude` / `codex` / `gemini`）做翻译与推广过滤时，支持单通道多模型路由与跨通道故障切换，按需配置即可
 - **会听指令**：`/订阅`、`/退订`、`/最新`、`/转推 <推文id>`、`/翻译 开`、`/回复 关`、`/转贴 开` 都在聊天里完成
+- **重大事故主动告警**：配置管理员私聊或运维群后，遇到 X Cookie 失效、代理/账号连续拉取失败、推文转发失败、无主动推送权限、素材库满、全部翻译路由崩溃、网关持续中断或致命异常时，第一时间在 QQ 给管理员发纯文本告警（带冷却折叠与恢复通知）
 - **群聊、私聊同一套逻辑**
 
 ---
@@ -328,6 +329,12 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
 | `translate.api.retries` | `0` | 单条 API 路由的瞬态故障重试次数（4xx/配额错误不重试；`0` = 不重试，上限 `3`） |
 | `translate.api.cooldownMs` | `180000` | 单条 API 路由失败后的独立冷却时长（毫秒，默认 3 分钟；`0` = 不冷却） |
 | `translate.api.routes` | `[]` | 大模型 API 多模型路由表：可切同端点不同模型，也可配不同 `baseUrl` / `apiKey` / `displayName` 按顺序自动故障切换 |
+| `alert.enabled` | `true` | 是否开启重大事故 QQ 管理员告警（需同时配置 `alert.targets`） |
+| `alert.targets` | `[]` | 接收告警的管理员 QQ 会话列表：私聊写 `"c2c:<openid>"`，群聊写 `"<group_openid>"`（可在 `state.json` 或 `node src/main.js groups` 查看；也兼容单字符串 `alert.target`） |
+| `alert.cooldownMinutes` | `60` | 同类告警的冷却时长（分钟），冷却期内重复故障只计数折叠不刷屏；`0` = 不冷却 |
+| `alert.fetchFailThreshold` | `3` | 全部账号或单个账号连续拉取失败达到多少轮后触发告警（避免偶发网络抖动误报） |
+| `alert.gatewayFailThreshold` | `5` | QQ 网关事件监听连续重连失败多少次后触发告警 |
+| `alert.notifyRecovery` | `true` | 已发出告警的故障恢复正常后，是否自动补发一条 `✅ 恢复：` 通知 |
 | `accounts[]` | — | 账号列表，见下 |
 
 翻译与推广判定示例（支持 Agent CLI 与大模型 API 各自多模型路由，或用顶层 `translate.routes` 自由混排，最终由 X 自动翻译兜底）：
@@ -393,6 +400,29 @@ set CLASH_EXE=C:\path\to\clash-win64.exe
   "api": { "baseUrl": "https://api.example.com/v1", "apiKey": "sk-xxxxxxxx", "timeoutMs": 30000 }
 }
 ```
+
+重大事故 QQ 管理员告警示例（把 `targets` 填成你的私聊 `c2c:<openid>` 或运维群 `<group_openid>`，配完可运行 `node src/main.js alert-test` 测试收信）：
+
+```jsonc
+"alert": {
+  "enabled": true,
+  "targets": [
+    "c2c:你的私聊openid"                  // 也可填群 openid，支持配置多个管理员
+  ],
+  "cooldownMinutes": 60,                  // 同类事故 60 分钟内不重复刷屏
+  "fetchFailThreshold": 3,                // 连续拉取失败 3 轮触发告警
+  "gatewayFailThreshold": 5,              // 网关连续中断 5 次触发告警
+  "notifyRecovery": true                  // 故障恢复后自动发一条恢复通知
+}
+```
+
+会触发管理员告警的重大事故包括：
+- **推文转发失败 / 缺主动消息权限（`40034105`）**：自动推送某条推文到群/私聊失败（含卡片与纯文本兜底双双失败未送达）时立即告警，附带账号、目标会话、推文 ID 与具体原因；
+- **X Cookie 失效（`401` / `403`）**：立即提醒重新复制 `auth_token` / `ct0`；
+- **全部账号或单账号连续多轮拉取失败**：达到 `fetchFailThreshold` 轮（如代理挂掉、网络中断或账号异常）后聚合告警，避免单轮抖动误报；
+- **QQ 素材库满（`40035007`）**：提示运行 `node src/main.js media --clean` 回收；
+- **全部翻译 / 推广模型路由不可用**：仅在所有配置的 CLI + API 路由全部挂掉并退回 X 翻译时告警（单模型切备用模型属于正常路由，不打扰）；
+- **QQ 网关监听持续中断 / 轮询主循环异常 / 未捕获致命异常**：及时提醒排查。
 
 单个账号的配置：
 
@@ -511,9 +541,10 @@ node src/main.js groups enable <openid>    # 打开某个会话的推送
 node src/main.js groups disable <openid>   # 关掉某个会话的推送
 node src/main.js groups remove <openid>    # 从名单里删掉
 node src/main.js watch             # 只监听事件，自动登记机器人所在的群
-# 手动试发（调样式、排查群权限）
+# 手动试发（调样式、排查群权限）与告警测试
 node src/main.js send-test --account <key> --id <推文id> --group <openid>
 node src/main.js send-tweet <推文链接> [--group <openid>]
+node src/main.js alert-test        # 向已配置的管理员 QQ 会话发送一条测试告警
 ```
 
 > `groups add/disable/...` 改的是 `state.json`，而常驻进程内存里也有一份。
@@ -537,6 +568,7 @@ src/
 ├─ format.js    Markdown 卡片渲染（转推 / 回复 / 引用 / 人物标记 / 卡片来源 / 视频提示 / 翻译标记 / 长链接折叠）
 ├─ fx.js        FxTwitter 详情：引用、真实图片尺寸、视频多档
 ├─ translate.js 翻译与推广判定：支持本地 Agent CLI、OpenAI 兼容 API、多模型路由与自动降级
+├─ alert.js     重大事故 QQ 管理员告警（按事件冷却折叠、URL 脱敏与自动恢复通知）
 ├─ store.js     state.json：会话、已读、开关、健康状态
 ├─ http.js      请求封装（代理、超时、大小上限、瞬断自动重试）
 ├─ commands.js  指令关键词匹配、推文 id 解析
@@ -610,7 +642,7 @@ Gateway(WS)                    Poller                       QQ OpenAPI
 ### 测试与调试技巧
 
 ```bash
-node test/pipeline.test.js          # 88 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、端到端
+node test/pipeline.test.js          # 91 个用例：渲染、过滤、去重、限频、素材回收、卡片元素、模型路由、告警、端到端
 node src/main.js once --dry-run     # 真跑一轮但只打印，改样式时最常用
 node src/main.js xprobe             # 只验证 X 侧
 ```

@@ -113,7 +113,7 @@ export function parseItemToggle(norm) {
 export function formatItemStatus({ kindName, verb, subs = [], names = {}, flags = {} }) {
   const lines = subs.length
     ? [`ℹ️ 当前已订阅的「${kindName}」转发状态：`]
-    : ['ℹ️ 本会话还没订阅任何账号，先发 /订阅 <账号>'];
+    : ['ℹ️ 本会话还没订阅任何账号，请先发「/订阅 <账号>」'];
   for (const key of subs) {
     lines.push(`  ${flags[key] ? '✅' : '🔕'} ${key} · ${names[key] || key}`);
   }

@@ -31,6 +31,13 @@ import {
 import { isVerifiedAuthor } from '../src/fx.js';
 import { parseClashListYaml, rewriteClashConfig } from '../scripts/prepare-local-proxy.mjs';
 import {
+  AdminAlerter,
+  alertConfig,
+  isAuthCookieError,
+  isMediaQuotaError,
+  sanitizeAlertText,
+} from '../src/alert.js';
+import {
   buildCliInvocation,
   classifyPromo,
   classifyPromoWithCli,
@@ -70,6 +77,7 @@ import {
   urlLinkLabel,
 } from '../src/format.js';
 import { request } from '../src/http.js';
+import { GroupWatcher } from '../src/gateway.js';
 import { Poller } from '../src/poller.js';
 import { GroupRateLimiter, QQClient } from '../src/qq.js';
 import { Store } from '../src/store.js';
@@ -4175,4 +4183,458 @@ test('LLM API 多模型路由与跨通道路由：主 API 报错自动切备用 
   );
   assert.equal(parseQuotaResetMs('Resets in 500ms'), 0, '500ms 不应误判为 500 分钟');
   assert.equal(parseQuotaResetMs('Resets in 2 hours 30 minutes'), (2 * 60 + 30) * 60_000);
+});
+
+test('管理员告警 AdminAlerter：冷却折叠、恢复通知、URL 脱敏与 40034005 自动降级重发', async () => {
+  // 1. 配置归一化：支持 targets 数组与单 target 去重，enabled=false 关闭
+  const c1 = alertConfig({
+    alert: { target: 'c2c:ADMIN1', targets: ['c2c:ADMIN1', 'GROUP_OPS'], cooldownMinutes: 30, fetchFailThreshold: 4 },
+  });
+  assert.equal(c1.enabled, true);
+  assert.deepEqual(c1.targets, ['c2c:ADMIN1', 'GROUP_OPS']);
+  assert.equal(c1.cooldownMs, 30 * 60_000);
+  assert.equal(c1.fetchFailThreshold, 4);
+  assert.equal(alertConfig({ alert: { enabled: false, targets: ['c2c:ADMIN1'] } }).enabled, false);
+  assert.equal(alertConfig({}).enabled, false);
+
+  assert.equal(isAuthCookieError(Object.assign(new Error('denied'), { code: 401 })), true);
+  assert.equal(isAuthCookieError(new Error('X 拒绝了请求（403），cookie 可能已失效')), true);
+  assert.equal(isAuthCookieError(new Error('获取 X 首页失败 HTTP 401（cookie 失效？）')), true);
+  assert.equal(
+    isAuthCookieError(new Error('获取 X 首页失败 HTTP 502（cookie 失效？）')),
+    false,
+    'HTTP 502 不应误判为 Cookie 失效',
+  );
+  assert.equal(isAuthCookieError(new Error('read ECONNRESET')), false);
+  assert.equal(isMediaQuotaError(Object.assign(new Error('full'), { code: 40035007 })), true);
+  assert.equal(isMediaQuotaError('图片: QQ 接口错误 40035007'), true);
+  assert.equal(isMediaQuotaError('素材库已满'), true);
+  assert.equal(isMediaQuotaError('文件大小超过 100MB'), false, '文件体积限制不应误判为素材库满');
+  assert.equal(isMediaQuotaError('消息长度超过 1000 字符'), false, '字符上限不应误判为素材库满');
+  assert.equal(sanitizeAlertText('访问 https://api.example.com/v1 失败'), '访问 api.example.com/v1 失败');
+  assert.equal(
+    sanitizeAlertText('代理 127.0.0.1 访问 https://m.x.com/a 失败', { defangDomains: true }),
+    '代理 127·0·0·1 访问 m·x·com/a 失败',
+    '单字符域名段与 IPv4 应全部去点脱敏',
+  );
+
+  // 2. 冷却折叠与恢复通知
+  let clock = 1_700_000_000_000;
+  const sentMsgs = [];
+  const fakeQq = {
+    sendGroupText: async (target, content) => {
+      sentMsgs.push({ target, content });
+    },
+  };
+  const alerter = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 10, notifyRecovery: true } },
+    qq: fakeQq,
+    logger: captureLogger(),
+    now: () => clock,
+  });
+
+  const r1 = await alerter.notify('x_fetch_all_failed', { title: '全部账号拉取连续失败', lines: ['原因：ECONNRESET'] });
+  assert.equal(r1.sent, 1);
+  assert.match(sentMsgs[0].content, /^🚨 告警：全部账号拉取连续失败/);
+  assert.doesNotMatch(sentMsgs[0].content, /x2qq/, '告警文案不应硬编码程序名');
+  assert.equal(sentMsgs[0].target, 'c2c:ADMIN1');
+
+  // 冷却期内重复触发会被折叠
+  clock += 60_000;
+  const r2 = await alerter.notify('x_fetch_all_failed', { title: '全部账号拉取连续失败', lines: ['原因：ECONNRESET'] });
+  const r3 = await alerter.notify('x_fetch_all_failed', { title: '全部账号拉取连续失败', lines: ['原因：ECONNRESET'] });
+  assert.equal(r2.throttled, true);
+  assert.equal(r3.suppressed, 2);
+  assert.equal(sentMsgs.length, 1);
+
+  // 冷却到期后重发，并附带折叠次数
+  clock += 10 * 60_000;
+  const r4 = await alerter.notify('x_fetch_all_failed', { title: '全部账号拉取连续失败', lines: ['原因：ECONNRESET'] });
+  assert.equal(r4.sent, 1);
+  assert.match(sentMsgs[1].content, /折叠：冷却期间已折叠同类异常 2 次/);
+
+  // 故障恢复后补发一条恢复通知，并清理状态
+  clock += 30_000;
+  const rec = await alerter.resolve('x_fetch_all_failed', { detail: '已恢复正常拉取' });
+  assert.equal(rec.sent, 1);
+  assert.match(sentMsgs[2].content, /^✅ 恢复：全部账号拉取连续失败/);
+  assert.doesNotMatch(sentMsgs[2].content, /x2qq/, '恢复文案不应硬编码程序名');
+  // 未处于告警态时再次 resolve 不会重复发消息
+  const recAgain = await alerter.resolve('x_fetch_all_failed', { detail: '重复调用' });
+  assert.equal(recAgain.skipped, true);
+
+  // 3. QQ 拒绝 URL（40034005）时自动把域名脱敏为 · 后重发成功
+  const retryMsgs = [];
+  const strictQq = {
+    sendGroupText: async (_target, content) => {
+      if (/[a-z]\.[a-z]/i.test(content)) {
+        throw Object.assign(new Error('不允许发送URL'), { code: 40034005 });
+      }
+      retryMsgs.push(content);
+    },
+  };
+  const alerter2 = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 0 } },
+    qq: strictQq,
+    logger: captureLogger(),
+  });
+  const rUrl = await alerter2.notify('url_test', {
+    title: '接口错误',
+    lines: ['错误：请求 https://m.x.com/v1 超时（代理 127.0.0.1）'],
+  });
+  assert.equal(rUrl.sent, 1);
+  assert.match(retryMsgs[0], /m·x·com/);
+  assert.match(retryMsgs[0], /127·0·0·1/);
+
+  // 4. 首次发信失败（sent=0）不锁死 60 分钟，1 分钟后恢复可重发；并发触发不重复发信且 resolve 等待在途告警
+  let failClock = 1_700_000_000_000;
+  let shouldFailSend = true;
+  let releaseSlowSend = null;
+  const failRetrySent = [];
+  const flakyQq = {
+    sendGroupText: async (_target, content) => {
+      if (shouldFailSend) throw new Error('QQ 暂时不可达');
+      if (releaseSlowSend === 'wait') {
+        await new Promise((resolve) => {
+          releaseSlowSend = resolve;
+        });
+      }
+      failRetrySent.push(content);
+    },
+  };
+  const alerter3 = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 60, notifyRecovery: true } },
+    qq: flakyQq,
+    logger: captureLogger(),
+    now: () => failClock,
+  });
+  const f1 = await alerter3.notify('flaky_key', { title: '网关异常', lines: ['原因：网络抖动'] });
+  assert.equal(f1.sent, 0);
+  // 同 1 分钟内短退避防风暴，且不记折叠次数
+  failClock += 10_000;
+  const f2 = await alerter3.notify('flaky_key', { title: '网关异常', lines: ['原因：网络抖动'] });
+  assert.equal(f2.throttled, true);
+  assert.equal(f2.suppressed, 0);
+  // 2 分钟后 QQ 恢复，无需苦等 60 分钟即可成功送达，且首次送达不带“已折叠”
+  failClock += 120_000;
+  shouldFailSend = false;
+  const f3 = await alerter3.notify('flaky_key', { title: '网关异常', lines: ['原因：网络抖动'] });
+  assert.equal(f3.sent, 1);
+  assert.doesNotMatch(failRetrySent[0], /折叠：/);
+
+  // 并发 notify 只发 1 次，resolve 等待在途 notify 完成后正常发恢复通知
+  releaseSlowSend = 'wait';
+  const pSlow1 = alerter3.notify('burst_key', { title: '并发异常', lines: ['原因：boom'] });
+  const pSlow2 = alerter3.notify('burst_key', { title: '并发异常', lines: ['原因：boom'] });
+  const pResolve = alerter3.resolve('burst_key', { detail: '并发恢复' });
+  const slow2Res = await pSlow2;
+  assert.equal(slow2Res.throttled, true);
+  releaseSlowSend();
+  const [slow1Res, resolveRes] = await Promise.all([pSlow1, pResolve]);
+  assert.equal(slow1Res.sent, 1);
+  assert.equal(resolveRes.sent, 1);
+  assert.equal(failRetrySent.length, 3, '并发触发应只发 1 条告警 + 1 条恢复');
+  assert.match(failRetrySent[2], /告警期间共折叠 1 次/);
+});
+
+test('Poller 拉取与 Cookie 重大事故告警：401 立刻告警、全部账号连续失败聚合告警并自动发恢复通知', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-alert-fetch-'));
+  const store = new Store(join(dir, 'state.json'));
+  await store.load();
+
+  const alerts = [];
+  const fakeQq = {
+    sendGroupText: async (target, content) => {
+      alerts.push({ target, content });
+    },
+  };
+  const cfg = {
+    ...baseConfig({ forward: { accountStaggerSec: 0 } }),
+    accounts: [
+      { key: 'a1', handle: 'acc_one', displayName: '账号一', provider: 'file' },
+      { key: 'a2', handle: 'acc_two', displayName: '账号二', provider: 'file' },
+    ],
+    alert: {
+      enabled: true,
+      targets: ['c2c:ADMIN1'],
+      cooldownMinutes: 60,
+      fetchFailThreshold: 3,
+      notifyRecovery: true,
+    },
+  };
+  const alerter = new AdminAlerter({ cfg, qq: fakeQq, logger: captureLogger() });
+  const poller = new Poller({ cfg, qq: fakeQq, store, logger: captureLogger(), alerter });
+
+  // 1. 模拟全部账号连续代理中断（ECONNRESET）：第 1、2 轮不告警，第 3 轮聚合发 1 条告警
+  let mode = 'econnreset';
+  poller.collectTweets = async (acc) => {
+    if (mode === 'econnreset') throw new Error('read ECONNRESET');
+    if (mode === 'cookie401') throw Object.assign(new Error('X 拒绝了请求（401），cookie 可能已失效'), { code: 401 });
+    if (mode === 'partialCookie403' && acc.key === 'a2') {
+      throw Object.assign(new Error('X 拒绝了请求（403），cookie 可能已失效'), { code: 403 });
+    }
+    if (mode === 'singleFail' && acc.key === 'a1') throw new Error('找不到用户 acc_one');
+    return [];
+  };
+
+  await poller.tick();
+  await poller.tick();
+  assert.equal(alerts.length, 0, '未达连续失败阈值前不打扰管理员');
+
+  await poller.tick();
+  assert.equal(alerts.length, 1, '第 3 轮全部失败应聚合发 1 条告警');
+  assert.match(alerts[0].content, /全部账号拉取连续失败/);
+  assert.match(alerts[0].content, /全部 2 个账号/);
+
+  // 恢复正常后自动发恢复通知
+  mode = 'ok';
+  await poller.tick();
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1].content, /^✅ 恢复：全部账号拉取已恢复/);
+
+  // 2. X Cookie 401 失效：首轮立刻发 1 条告警（不按 2 个账号重复发）
+  mode = 'cookie401';
+  await poller.tick();
+  assert.equal(alerts.length, 3);
+  assert.match(alerts[2].content, /X Cookie 可能已失效/);
+
+  mode = 'ok';
+  await poller.tick();
+  assert.equal(alerts.length, 4);
+  assert.match(alerts[3].content, /^✅ 恢复：X Cookie 拉取已恢复/);
+
+  // 3. 部分账号 403、另一账号成功：不应在同一轮或下一轮被成功账号误判恢复而绕过冷却
+  mode = 'partialCookie403';
+  await poller.tick();
+  assert.equal(alerts.length, 5, '首个 403 账号应立即发 1 条 Cookie 告警');
+  assert.match(alerts[4].content, /X Cookie 可能已失效/);
+  await poller.tick();
+  assert.equal(alerts.length, 5, '另一账号成功时不应误发恢复通知或绕过冷却重复告警');
+
+  mode = 'ok';
+  await poller.tick();
+  assert.equal(alerts.length, 6, '全部账号无鉴权报错后才补发 Cookie 恢复通知');
+  assert.match(alerts[5].content, /^✅ 恢复：X Cookie 拉取已恢复/);
+
+  // 4. 单账号连续 3 轮失败：只告警该账号
+  mode = 'singleFail';
+  await poller.tick();
+  await poller.tick();
+  assert.equal(alerts.length, 6);
+  await poller.tick();
+  assert.equal(alerts.length, 7);
+  assert.match(alerts[6].content, /账号 \[acc_one\] 连续拉取失败/);
+});
+
+test('Poller 推送失败（含无抛错未送达）、无权限 40034105、素材满 40035007 与全翻译路由崩溃告警', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'x2qq-alert-push-'));
+  const store = new Store(join(dir, 'state.json'));
+  await store.load();
+  store.addGroup('G1', { enabled: true, accounts: ['a1'] });
+  store.setTranslate('G1', false);
+
+  const alerts = [];
+  let deliverMode = 'silentFail';
+  const fakeQq = {
+    sendGroupText: async (target, content) => {
+      alerts.push({ target, content });
+    },
+    wantInlineImages: async () => false,
+    prepareHeader: async () => null,
+    deliver: async () => {
+      if (deliverMode === 'silentFail') {
+        return { text: false, images: 0, errors: ['卡片: HTTP 500', '文本: 接口超时'] };
+      }
+      if (deliverMode === 'perm40105') {
+        throw Object.assign(new Error('no proactive permission'), { code: 40034105 });
+      }
+      if (deliverMode === 'quota40035007') {
+        return { text: true, images: 0, errors: ['图片: QQ 接口错误 40035007 素材已满'] };
+      }
+      return { text: true, images: 0, errors: [] };
+    },
+  };
+
+  const cfg = {
+    ...baseConfig({ forward: { accountStaggerSec: 0 } }),
+    accounts: [{ key: 'a1', handle: 'acc_one', displayName: '账号一', provider: 'file' }],
+    translate: {
+      provider: 'cli',
+      cli: {
+        preset: 'agy',
+        command: 'agy',
+        retries: 0,
+        cooldownMs: 0,
+        routes: [
+          { displayName: '主模', model: 'm1' },
+          { displayName: '备模', model: 'm2' },
+        ],
+      },
+    },
+    alert: {
+      enabled: true,
+      targets: ['c2c:ADMIN1'],
+      cooldownMinutes: 60,
+      notifyRecovery: true,
+    },
+  };
+  const alerter = new AdminAlerter({ cfg, qq: fakeQq, logger: captureLogger() });
+  let m2Fail = false;
+  const poller = new Poller({
+    cfg,
+    qq: fakeQq,
+    store,
+    logger: captureLogger(),
+    alerter,
+    runCli: async (_p, cliCfg) => {
+      if (cliCfg.model === 'm1') throw new Error('RESOURCE_EXHAUSTED');
+      if (m2Fail) throw new Error('m2 down');
+      return '备模译文';
+    },
+  });
+  poller.tweetDetail = async () => null;
+  poller.fetchTweetExtras = async () => ({ photoTags: new Map(), card: null, hashtags: [], verified: null, isEdited: false });
+  poller.collectTweets = async () => [
+    {
+      key: 'x:9001',
+      tweet: {
+        id: 'x:9001',
+        link: 'https://x.com/acc_one/status/9001',
+        text: '测试推文',
+        published: new Date(),
+        images: [],
+        isReply: false,
+        isRetweet: false,
+      },
+    },
+  ];
+  poller.translateTweet = async () => 'X 译文';
+
+  // 1. deliver 返回 { text: false }（不抛错但实际未送达）：应计入失败并立刻告警管理员
+  const r1 = await poller.tick();
+  assert.equal(r1.failed, 1);
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].content, /推文转发失败/);
+  assert.match(alerts[0].content, /文本: 接口超时/);
+
+  // 2. 40034105 无主动消息权限：告警管理员去手机 QQ 开权限
+  deliverMode = 'perm40105';
+  await poller.tick();
+  assert.equal(alerts.length, 2);
+  assert.match(alerts[1].content, /缺少主动推送权限（40034105）/);
+
+  // 3. 推送恢复成功且遇到 40035007 素材库满：触发恢复通知 + 素材库满告警
+  deliverMode = 'quota40035007';
+  await poller.tick();
+  assert.ok(alerts.some((a) => /推文转发已恢复/.test(a.content)));
+  assert.ok(alerts.some((a) => /主动推送权限已恢复/.test(a.content)));
+  assert.ok(alerts.some((a) => /QQ 素材库配额已满（40035007）/.test(a.content)));
+
+  // 4. 翻译路由：单模型切备模成功不告警；全部路由挂掉回退 X 才告警，恢复后发恢复通知
+  const countBeforeTr = alerts.length;
+  const okFailover = await poller.translateBody(cfg, 'テスト', '9002');
+  assert.deepEqual(okFailover, { text: '备模译文', by: '备模' });
+  assert.equal(alerts.length, countBeforeTr, '单路由切备模成功属于正常路由，不应告警');
+
+  m2Fail = true;
+  const allFail = await poller.translateBody(cfg, 'テスト', '9003');
+  assert.deepEqual(allFail, { text: 'X 译文', by: 'X' });
+  assert.equal(alerts.length, countBeforeTr + 1);
+  assert.match(alerts[alerts.length - 1].content, /翻译模型路由全部不可用/);
+
+  m2Fail = false;
+  await poller.translateBody(cfg, 'テスト', '9004');
+  assert.equal(alerts.length, countBeforeTr + 2);
+  assert.match(alerts[alerts.length - 1].content, /^✅ 恢复：模型路由已恢复/);
+
+  // 5. 网关闪断（READY 后未满 stableSessionMs 即断开）不提前 resolve 绕过冷却，稳定连接后才发恢复通知
+  const gwAlerts = [];
+  const gwAlerter = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 60, gatewayFailThreshold: 2, notifyRecovery: true } },
+    qq: {
+      sendGroupText: async (target, content) => {
+        gwAlerts.push({ target, content });
+      },
+    },
+    logger: captureLogger(),
+  });
+  const gwSrv = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ url: 'ws://127.0.0.1:1/mock' }));
+  });
+  await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
+  const OrigWebSocket = globalThis.WebSocket;
+  let wsAttempt = 0;
+  let activeMockWs = null;
+  let stableDone;
+  const stablePromise = new Promise((r) => {
+    stableDone = r;
+  });
+  class MockWebSocket extends EventTarget {
+    constructor() {
+      super();
+      activeMockWs = this;
+      const attempt = ++wsAttempt;
+      setTimeout(() => {
+        this.dispatchEvent(new Event('open'));
+        this.dispatchEvent(
+          Object.assign(new Event('message'), {
+            data: JSON.stringify({ op: 10, d: { heartbeat_interval: 60_000 } }),
+          }),
+        );
+        this.dispatchEvent(
+          Object.assign(new Event('message'), {
+            data: JSON.stringify({ op: 0, t: 'READY', d: { session_id: `s-${attempt}` } }),
+          }),
+        );
+        // 前 3 次 READY 后立刻被踢（< stableSessionMs），第 4 次稳定保持
+        if (attempt <= 3) {
+          setTimeout(() => {
+            this.dispatchEvent(Object.assign(new Event('close'), { code: 1006, reason: 'kicked' }));
+          }, 15);
+        }
+      }, 5);
+    }
+    send() {}
+    close() {}
+  }
+  try {
+    globalThis.WebSocket = MockWebSocket;
+    const port = gwSrv.address().port;
+    const watcher = new GroupWatcher({
+      cfg: { qq: { apiBase: `http://127.0.0.1:${port}` } },
+      logger: captureLogger(),
+      getToken: async () => 'tok',
+      stableSessionMs: 80,
+      onDisconnect: (streak, err) => {
+        if (streak >= gwAlerter.config.gatewayFailThreshold) {
+          gwAlerter
+            .notify('gateway_disconnected', {
+              title: 'QQ 网关监听持续中断',
+              lines: [`连续中断：${streak} 次`, `原因：${err.message}`],
+            })
+            .catch(() => {});
+        }
+      },
+      onStable: async () => {
+        await gwAlerter.resolve('gateway_disconnected', {
+          title: 'QQ 网关事件监听已恢复',
+          detail: '群/私聊指令监听已恢复稳定连接',
+        });
+        stableDone();
+      },
+    });
+    const runTask = watcher.run();
+    await stablePromise;
+    watcher.stop();
+    activeMockWs?.dispatchEvent(Object.assign(new Event('close'), { code: 1000, reason: 'bye' }));
+    await runTask;
+    assert.equal(gwAlerts.length, 2, '闪断期间只应发 1 条告警，稳定重连后补发 1 条恢复，不得风暴刷屏');
+    assert.match(gwAlerts[0].content, /^🚨 告警：QQ 网关监听持续中断/);
+    assert.match(gwAlerts[1].content, /^✅ 恢复：QQ 网关事件监听已恢复/);
+    assert.match(gwAlerts[1].content, /告警期间共折叠 1 次/);
+  } finally {
+    globalThis.WebSocket = OrigWebSocket;
+    gwSrv.close();
+  }
 });
