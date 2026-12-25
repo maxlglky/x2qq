@@ -1,3 +1,4 @@
+import { formatNoticeMarkdown } from './format.js';
 import { dropLoneSurrogate, targetLabel } from './util.js';
 
 /**
@@ -5,7 +6,7 @@ import { dropLoneSurrogate, targetLabel } from './util.js';
  * - 支持私聊（c2c:<openid>）或群聊（<group_openid>）作为告警接收目标，支持多个管理员；
  * - 按事件 key 独立冷却与折叠，避免单次故障引发刷屏，也避免触碰 QQ 主动消息频控；
  * - 故障恢复后自动发送一条简短恢复通知（可配置关闭）；
- * - 告警本身发纯文本（msg_type=0），不依赖 Markdown 卡片或素材库，素材库满/卡片挂掉时仍能送达；
+ * - 告警默认发纯文字 Markdown（msg_type=2，不依赖素材库），发送失败时自动回退纯文本（msg_type=0）；
  * - 对错误文案中的裸 URL 做安全脱敏，并在 QQ 拒绝 URL 时自动降级去点重发，绝不把告警异常抛回主流程。
  */
 
@@ -14,6 +15,7 @@ const FAILED_RETRY_COOLDOWN_MS = 60_000;
 const DEFAULT_FETCH_FAIL_THRESHOLD = 3;
 const DEFAULT_GATEWAY_FAIL_THRESHOLD = 5;
 const MAX_ALERT_CHARS = 800;
+const MAX_ALERT_MD_CHARS = 1200;
 
 function parseNonNegNumber(raw, fallback) {
   if (raw === '' || raw === null || raw === undefined || typeof raw === 'boolean') return fallback;
@@ -67,17 +69,17 @@ export function isMediaQuotaError(errOrText) {
   return /40035007|素材.*(?:满|超限|上限|超过\s*100(?![\dM]))|超过\s*100\s*张/.test(msg);
 }
 
-/** 识别 QQ 拒绝纯文本含 URL 的报错。 */
-function isUrlRejectedError(err) {
+/** 识别 QQ 拒绝消息含 URL 的报错（40034005）。 */
+export function isUrlRejectedError(err) {
   if (Number(err?.code) === 40034005) return true;
   const msg = String(err?.message || err || '');
   return /40034005|不允许发送\s*url|url.*not allowed|链接.*不允许/i.test(msg);
 }
 
-/** 把文本里的 http(s):// 协议头去掉，避免错误日志中的接口 URL 触发 QQ 纯文本拦截。 */
+/** 把文本里的 http(s):// 协议头去掉，避免错误日志中的接口 URL 触发 QQ 拦截。 */
 export function sanitizeAlertText(text, { defangDomains = false } = {}) {
   let out = String(text || '')
-    .replace(/\r\n/g, '\n')
+    .replace(/\r\n?/g, '\n')
     .replace(/https?:\/\//gi, '');
   if (defangDomains) {
     // 正向预查避免消耗右侧字符，确保单字符域名段（m.x.com）与 IPv4（127.0.0.1）全部脱敏
@@ -136,7 +138,10 @@ export class AdminAlerter {
   }
 
   get enabled() {
-    return this.config.enabled && Boolean(this.qq?.sendGroupText);
+    return (
+      this.config.enabled &&
+      (typeof this.qq?.sendGroupMarkdown === 'function' || typeof this.qq?.sendGroupText === 'function')
+    );
   }
 
   /** 启动日志用的一行描述。 */
@@ -147,31 +152,100 @@ export class AdminAlerter {
   }
 
   async sendToTargets(rawMessage) {
-    const message = truncateAlert(sanitizeAlertText(rawMessage));
+    const mdCap = Math.min(
+      MAX_ALERT_MD_CHARS,
+      Number(this.cfg?.forward?.maxMarkdownChars) > 0
+        ? Number(this.cfg.forward.maxMarkdownChars)
+        : MAX_ALERT_MD_CHARS,
+    );
+    const plainBase = truncateAlert(sanitizeAlertText(rawMessage));
+    const mdBase = formatNoticeMarkdown(plainBase, { maxChars: mdCap });
+    let plainDefanged = null;
+    let mdDefanged = null;
+    const getDefanged = () => {
+      if (plainDefanged === null) {
+        plainDefanged = truncateAlert(sanitizeAlertText(rawMessage, { defangDomains: true }));
+        mdDefanged = formatNoticeMarkdown(plainDefanged, { maxChars: mdCap });
+      }
+      return { plain: plainDefanged, md: mdDefanged };
+    };
+
+    const canMd = typeof this.qq?.sendGroupMarkdown === 'function';
+    const canText = typeof this.qq?.sendGroupText === 'function';
     let sent = 0;
     const errors = [];
+
     for (const target of this.config.targets) {
-      try {
-        await this.qq.sendGroupText(target, message);
-        sent += 1;
-      } catch (err) {
-        if (isUrlRejectedError(err)) {
-          try {
-            const defanged = truncateAlert(sanitizeAlertText(rawMessage, { defangDomains: true }));
-            await this.qq.sendGroupText(target, defanged);
-            sent += 1;
-            continue;
-          } catch (retryErr) {
-            const retryMsg = retryErr?.message || String(retryErr);
-            errors.push(`${targetLabel(target)}: ${retryMsg}`);
-            this.logger?.warn?.(`发送管理员告警失败（${targetLabel(target)}）：${retryMsg}`);
+      let mdErr = null;
+      let urlRejected = false;
+
+      if (canMd && mdBase) {
+        try {
+          await this.qq.sendGroupMarkdown(target, mdBase);
+          sent += 1;
+          continue;
+        } catch (err) {
+          mdErr = err;
+          if (isUrlRejectedError(err)) {
+            urlRejected = true;
+            const defangedMd = getDefanged().md;
+            if (defangedMd && defangedMd !== mdBase) {
+              try {
+                await this.qq.sendGroupMarkdown(target, defangedMd);
+                sent += 1;
+                continue;
+              } catch (retryErr) {
+                mdErr = retryErr;
+              }
+            }
+          }
+          const mdCode = Number(mdErr?.code);
+          if (mdCode === 22009 || mdCode === 40034105) {
+            const msg = mdErr?.message || String(mdErr);
+            errors.push(`${targetLabel(target)}: ${msg}`);
+            this.logger?.warn?.(`发送管理员告警失败（${targetLabel(target)}）：${msg}`);
             continue;
           }
+          if (canText) {
+            this.logger?.debug?.(
+              `管理员告警 Markdown 发送失败（${targetLabel(target)}），回退纯文本：${mdErr?.message || mdErr}`,
+            );
+          }
         }
-        const errMsg = err?.message || String(err);
-        errors.push(`${targetLabel(target)}: ${errMsg}`);
-        this.logger?.warn?.(`发送管理员告警失败（${targetLabel(target)}）：${errMsg}`);
       }
+
+      if (canText) {
+        const initialPlain = urlRejected ? getDefanged().plain : plainBase;
+        try {
+          await this.qq.sendGroupText(target, initialPlain);
+          sent += 1;
+          continue;
+        } catch (err) {
+          if (!urlRejected && isUrlRejectedError(err)) {
+            const defangedPlain = getDefanged().plain;
+            if (defangedPlain && defangedPlain !== initialPlain) {
+              try {
+                await this.qq.sendGroupText(target, defangedPlain);
+                sent += 1;
+                continue;
+              } catch (retryErr) {
+                const retryMsg = retryErr?.message || String(retryErr);
+                errors.push(`${targetLabel(target)}: ${retryMsg}`);
+                this.logger?.warn?.(`发送管理员告警失败（${targetLabel(target)}）：${retryMsg}`);
+                continue;
+              }
+            }
+          }
+          const errMsg = err?.message || String(err);
+          errors.push(`${targetLabel(target)}: ${errMsg}`);
+          this.logger?.warn?.(`发送管理员告警失败（${targetLabel(target)}）：${errMsg}`);
+          continue;
+        }
+      }
+
+      const fallbackErr = mdErr?.message || String(mdErr || (plainBase ? '缺少发送接口' : '告警内容为空'));
+      errors.push(`${targetLabel(target)}: ${fallbackErr}`);
+      this.logger?.warn?.(`发送管理员告警失败（${targetLabel(target)}）：${fallbackErr}`);
     }
     return { sent, errors };
   }

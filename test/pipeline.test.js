@@ -67,6 +67,7 @@ import {
   writeJsonAtomic,
 } from '../src/util.js';
 import {
+  formatNoticeMarkdown,
   formatTweet,
   formatTweetMarkdown,
   escapeMarkdownText,
@@ -2094,6 +2095,7 @@ test('单独发的图片被判违规时，补一句文字说明而不是静默�
       }
       const payload = body ? JSON.parse(body) : {};
       if (payload.msg_type === 2) {
+        texts.push(payload.markdown?.content || '');
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ id: 'card' }));
         return;
@@ -2131,8 +2133,8 @@ test('单独发的图片被判违规时，补一句文字说明而不是静默�
     assert.equal(result.images, 0);
     assert.equal(result.imagesBlocked, 1);
     assert.ok(
-      texts.some((t) => t.includes('因内容违规无法发送')),
-      '应该补一条文字说明',
+      texts.some((t) => t.includes('**⚠️ 有 1 张配图因内容违规无法发送**')),
+      '应该优先以 Markdown 补一条违规提示说明',
     );
   } finally {
     server.close();
@@ -3979,7 +3981,7 @@ test('模型路由配置解析：支持 cli.routes、api.routes、跨通道 tran
   assert.equal(conf.routes.length, 6);
   assert.equal(
     formatRouteChain(conf),
-    'Claude Sonnet 5.5（Agent CLI） → Gemini Helium（Agent CLI） → gemini-4-neon-low（Agent CLI） → o4-mini（Agent CLI） → 主力API（LLM API） → 备用API（LLM API） → X 自动翻译',
+    'Claude Sonnet 5.5（Agent CLI）→Gemini Helium（Agent CLI）→gemini-4-neon-low（Agent CLI）→o4-mini（Agent CLI）→主力API（LLM API）→备用API（LLM API）→X自动翻译',
   );
   assert.equal(routeTag(conf.routes[0]), 'Claude Sonnet 5.5（Agent CLI）');
   assert.equal(routeTag(conf.routes[4]), '主力API（LLM API）');
@@ -4011,7 +4013,7 @@ test('模型路由配置解析：支持 cli.routes、api.routes、跨通道 tran
     },
   });
   assert.equal(xOnly.routes.length, 0);
-  assert.equal(formatRouteChain(xOnly), 'X 自带的中文翻译');
+  assert.equal(formatRouteChain(xOnly), 'X自带的中文翻译');
 
   // 3. 配额重置时间解析与上限封顶（30 分钟），cooldownMs=0 始终禁用冷却
   assert.equal(parseQuotaResetMs(new Error('Third-party quota reached. Resets in 78h56m15s.')), (78 * 3600 + 56 * 60 + 15) * 1000);
@@ -5042,11 +5044,11 @@ test('routeTag 与 formatRouteChain 边界处理：缺 label、空项、空 cust
       provider: 'auto',
       routes: [null, { type: 'cli', model: 'm1' }, { type: 'api', displayName: '备模' }, { type: 'cli', label: 'Agent CLI' }],
     }),
-    'm1（Agent CLI） → 备模（LLM API） → Agent CLI → X 自动翻译',
+    'm1（Agent CLI）→备模（LLM API）→Agent CLI→X自动翻译',
   );
   assert.equal(
     formatRouteChain({ provider: 'cli', routes: [null, undefined] }),
-    'X 自动翻译（未配齐可用模型路由）',
+    'X自动翻译（未配齐可用模型路由）',
   );
 });
 
@@ -5456,4 +5458,262 @@ test('agy 路由归一化、isTimeoutError 与冷却策略边界回归', async (
   await pollerShort.translateBody(cfgZeroAfter, '过期后测试2', 's2');
   assert.equal(shortCliCalls, 2, '冷却过期后应重新尝试 CLI');
   assert.equal(pollerShort.routeCooldowns.has(routeKey), false, '过期且新冷却为 0 时不应残留旧冷却记录');
+});
+
+test('formatNoticeMarkdown 与 QQClient 提示消息默认 Markdown 发送及纯文本兜底', async () => {
+  // 1. 单行提示：带键值冒号只加粗前缀，带括号内冒号不误拆，普通单行整体加粗，多码元 emoji 精确匹配
+  assert.equal(
+    formatNoticeMarkdown('✅ 已开启翻译，当前路由：主模（Agent CLI）→X自动翻译'),
+    '**✅ 已开启翻译，当前路由**：主模（Agent CLI）→X自动翻译',
+  );
+  assert.equal(
+    formatNoticeMarkdown('⚠️ 未获取到推文（ID：123456），可能已删除或 ID 有误'),
+    '**⚠️ 未获取到推文（ID：123456），可能已删除或 ID 有误**',
+  );
+  assert.equal(
+    formatNoticeMarkdown('⚠️ 视频因内容违规无法发送'),
+    '**⚠️ 视频因内容违规无法发送**',
+  );
+  assert.equal(
+    formatNoticeMarkdown('⚠️ ：内容'),
+    '**⚠️ ：内容**',
+    '冒号前只有空白时不应生成非法 **⚠️ **',
+  );
+  assert.equal(
+    formatNoticeMarkdown('ℹ️ 提示 ：内容'),
+    '**ℹ️ 提示**：内容',
+    '冒号前的尾随空格应裁掉避免破坏加粗闭合',
+  );
+  assert.equal(
+    formatNoticeMarkdown(`ℹ️ ${'甲'.repeat(27)}：值`),
+    `**ℹ️ ${'甲'.repeat(27)}**：值`,
+    '多码元 emoji 不应吞掉前缀长度预算',
+  );
+  assert.equal(
+    formatNoticeMarkdown('🔥 提示：测试'),
+    '**🔥 提示：测试**',
+    '非白名单 emoji 不应借高代理项误命中键值拆分',
+  );
+  assert.equal(
+    formatNoticeMarkdown('⚠️ 路径失败 C:\\', null),
+    '**⚠️ 路径失败 C:\\\u200B**',
+    '末尾反斜杠不应转义闭合 **，且 opts=null 安全',
+  );
+
+  // 1.5 截断不超上限且不留未闭合 **
+  const longSingle = formatNoticeMarkdown(`⚠️ ${'很长的内容'.repeat(10)}`, { maxChars: 20 });
+  assert.ok(longSingle.length <= 20, `截断后不应超 maxChars，实际 ${longSingle.length}`);
+  assert.equal((longSingle.match(/\*\*/g) || []).length % 2, 0, '单行截断不应留未闭合 **');
+  assert.ok(longSingle.endsWith('…**'));
+  const longHeading = formatNoticeMarkdown('🚨 告警：一个非常非常长的故障标题\n原因：test', { maxChars: 24 });
+  assert.ok(longHeading.length <= 24);
+  assert.equal((longHeading.match(/\*\*/g) || []).length % 2, 0, '标题截断不应留未闭合 **');
+
+  // 2. 多行状态列表、告警键值行、引用提示块与危险 Markdown/HTML/链接/~~~ 代码围栏转义
+  const statusMd = formatNoticeMarkdown(
+    formatItemStatus({
+      kindName: '回复',
+      verb: '回复',
+      subs: ['acc1', 'acc2'],
+      names: { acc1: '账号一', acc2: '账号二' },
+      flags: { acc1: true, acc2: false },
+    }),
+  );
+  assert.match(statusMd, /^### \*\*ℹ️ 当前已订阅的「回复」转发状态：\*\*/);
+  assert.match(statusMd, /\n- ✅ acc1 · 账号一\n- 🔕 acc2 · 账号二\n/);
+  assert.match(statusMd, /\n> \*\*用法\*\*：\/回复 <账号> 开\|关\n> \/回复 开\|关（批量）$/);
+
+  const safeMd = formatNoticeMarkdown(
+    '🚨 告警：异常 *星号*\n时间：2026-12-25 12:00:00\n原因：失败 <openid> [点我](https://evil.example)\n可用账号：\n---\n# 伪造标题\n~~~js\nconst a = 1;\n~~~\n提示：同类告警 60 分钟内不再重复发送',
+  );
+  assert.match(safeMd, /^### 🚨 告警：异常 \*星号\*/);
+  assert.match(safeMd, /- \*\*时间\*\*：2026-12-25 12:00:00/);
+  assert.match(safeMd, /- \*\*原因\*\*：失败 <\u200Bopenid> \[点我\]\u200B\(https:\/\/evil\.example\)/);
+  assert.match(safeMd, /- \*\*可用账号\*\*：/);
+  assert.match(safeMd, /\n\u200B---\n\u200B# 伪造标题\n\u200B~~~js\nconst a = 1;\n\u200B~~~\n/);
+  assert.match(safeMd, /\n> \*\*提示\*\*：同类告警 60 分钟内不再重复发送$/);
+
+  // 3. QQClient.sendGroupReply / sendGroupNotice：默认发 msg_type=2，40034005 去点重试，失败自动回退 msg_type=0 并保留 msg_id/msg_seq
+  const calls = [];
+  let mdMode = 'ok';
+  let txtMode = 'ok';
+  const qq = new QQClient(baseConfig(), captureLogger());
+  qq.sendGroupMarkdown = async (group, content, extra) => {
+    calls.push({ kind: 'markdown', group, content, extra });
+    if (mdMode === 'url40034005' && /[a-z0-9]\.[a-z0-9]/i.test(content)) {
+      throw Object.assign(new Error('不允许发送URL'), { code: 40034005 });
+    }
+    if (mdMode === 'fail') throw new Error('markdown unavailable');
+    if (mdMode === 'perm') throw Object.assign(new Error('no proactive permission'), { code: 40034105 });
+    if (mdMode === 'rate') throw Object.assign(new Error('rate limit'), { code: 22009 });
+    return { id: 'md-1' };
+  };
+  qq.sendGroupText = async (group, content, extra) => {
+    calls.push({ kind: 'text', group, content, extra });
+    if (txtMode === 'url40034005' && /[a-z0-9]\.[a-z0-9]/i.test(content)) {
+      throw Object.assign(new Error('不允许发送URL'), { code: 40034005 });
+    }
+    return { id: 'txt-1' };
+  };
+
+  const rOk = await qq.sendGroupReply('G1', 'ℹ️ 暂未抓取到推文，请稍后再试', 'M1', 1);
+  assert.equal(rOk.styleUsed, 'markdown');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].kind, 'markdown');
+  assert.equal(calls[0].content, '**ℹ️ 暂未抓取到推文，请稍后再试**');
+  assert.deepEqual(calls[0].extra, { msg_id: 'M1', msg_seq: 1 });
+
+  // Markdown 遇 40034005 时先去点重发 Markdown
+  mdMode = 'url40034005';
+  const rUrlMd = await qq.sendGroupReply('G1', '❌ 拉取最新推文失败：connect 127.0.0.1 访问 https://api.fxtwitter.com 超时', 'M1b', 1);
+  assert.equal(rUrlMd.styleUsed, 'markdown');
+  assert.match(calls[calls.length - 1].content, /127·0·0·1/);
+  assert.match(calls[calls.length - 1].content, /api·fxtwitter·com/);
+
+  mdMode = 'fail';
+  txtMode = 'url40034005';
+  const rFallback = await qq.sendGroupReply('G1', '⚠️ 找不到账号「https://x.com/foo」\n可用账号：a1、a2', 'M2', 2);
+  assert.equal(rFallback.styleUsed, 'text');
+  assert.equal(calls[calls.length - 1].kind, 'text');
+  assert.match(calls[calls.length - 1].content, /x·com\/foo/);
+  assert.deepEqual(calls[calls.length - 1].extra, { msg_id: 'M2', msg_seq: 2 });
+
+  // opts.markdown = false 时直走纯文本，opts = null 不崩
+  txtMode = 'ok';
+  const rPlainOpt = await qq.sendGroupNotice('G1', 'ℹ️ 纯文本直发', {}, { markdown: false });
+  assert.equal(rPlainOpt.styleUsed, 'text');
+  mdMode = 'ok';
+  const rNullOpts = await qq.sendGroupNotice('G1', 'ℹ️ 空选项测试', {}, null);
+  assert.equal(rNullOpts.styleUsed, 'markdown');
+
+  // 40034105 / 22009 应直接透传，不无谓回退纯文本
+  mdMode = 'perm';
+  const beforePerm = calls.length;
+  await assert.rejects(
+    () => qq.sendGroupNotice('G1', '⚠️ 测试权限透传'),
+    (err) => err.code === 40034105,
+  );
+  assert.equal(calls.length, beforePerm + 1, '40034105 不应再多打一次 sendGroupText');
+
+  mdMode = 'rate';
+  await assert.rejects(
+    () => qq.sendGroupNotice('G1', '⚠️ 测试频控透传'),
+    (err) => err.code === 22009,
+  );
+  assert.equal(calls.length, beforePerm + 2, '22009 不应再多打一次 sendGroupText');
+});
+
+test('AdminAlerter 默认 Markdown 发送、40034005 脱敏重试与纯文本兜底', async () => {
+  const sent = [];
+  let mdBehavior = 'ok';
+  let txtBehavior = 'ok';
+  const dualQq = {
+    sendGroupMarkdown: async (target, content) => {
+      if (mdBehavior === 'url40034005' && /[a-z0-9]\.[a-z0-9]/i.test(content)) {
+        throw Object.assign(new Error('不允许发送URL'), { code: 40034005 });
+      }
+      if (mdBehavior === 'down') throw new Error('markdown api 500');
+      if (mdBehavior === 'perm40034105') throw Object.assign(new Error('no proactive msg'), { code: 40034105 });
+      sent.push({ kind: 'markdown', target, content });
+    },
+    sendGroupText: async (target, content) => {
+      if (txtBehavior === 'url40034005' && /[a-z0-9]\.[a-z0-9]/i.test(content)) {
+        throw Object.assign(new Error('不允许发送URL'), { code: 40034005 });
+      }
+      sent.push({ kind: 'text', target, content });
+    },
+  };
+  const alerter = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 0, notifyRecovery: true } },
+    qq: dualQq,
+    logger: captureLogger(),
+  });
+
+  // 1. 默认走 Markdown 卡片，恢复通知同样默认 Markdown
+  const r1 = await alerter.notify('md_ok', {
+    title: '全部账号拉取连续失败',
+    lines: ['连续失败：3 轮', '原因：read ECONNRESET', '建议：检查本地代理'],
+  });
+  assert.equal(r1.sent, 1);
+  assert.equal(sent[0].kind, 'markdown');
+  assert.match(sent[0].content, /^### \*\*🚨 告警：全部账号拉取连续失败\*\*/);
+  assert.match(sent[0].content, /- \*\*连续失败\*\*：3 轮/);
+  assert.match(sent[0].content, /> \*\*建议\*\*：检查本地代理/);
+
+  const rec = await alerter.resolve('md_ok', { detail: '已恢复正常拉取' });
+  assert.equal(rec.sent, 1);
+  assert.equal(sent[1].kind, 'markdown');
+  assert.match(sent[1].content, /^### \*\*✅ 恢复：全部账号拉取连续失败\*\*/);
+
+  // 2. Markdown 遇 40034005 时先去点重发 Markdown，仍保留 Markdown 格式
+  mdBehavior = 'url40034005';
+  const r2 = await alerter.notify('md_url', {
+    title: '接口报错',
+    lines: ['原因：代理 127.0.0.1 访问 https://m.x.com/v1 超时'],
+  });
+  assert.equal(r2.sent, 1);
+  assert.equal(sent[2].kind, 'markdown');
+  assert.match(sent[2].content, /127·0·0·1/);
+  assert.match(sent[2].content, /m·x·com/);
+
+  // 3. Markdown 不可用时自动回退纯文本，纯文本遇 40034005 时同样去点重发
+  mdBehavior = 'down';
+  txtBehavior = 'url40034005';
+  const r3 = await alerter.notify('md_fallback', {
+    title: '回退测试',
+    lines: ['原因：请求 https://api.example.com/v1 失败'],
+  });
+  assert.equal(r3.sent, 1);
+  assert.equal(sent[3].kind, 'text');
+  assert.match(sent[3].content, /^🚨 告警：回退测试/);
+  assert.match(sent[3].content, /api·example·com/);
+
+  // 4. Markdown 报 40034105（缺主动权限）时直接记录失败，不再无谓尝试纯文本
+  mdBehavior = 'perm40034105';
+  txtBehavior = 'ok';
+  const before = sent.length;
+  const r4 = await alerter.notify('md_perm', { title: '权限测试', lines: ['原因：test'] });
+  assert.equal(r4.sent, 0);
+  assert.equal(sent.length, before);
+
+  // 5. 多目标隔离：目标 1 报 40034105 不影响目标 2 正常送达，且无域名可脱敏时不重复发相同 Markdown
+  let noDotMdAttempts = 0;
+  const multiSent = [];
+  const multiAlerter = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['GROUP_DENIED', 'c2c:ADMIN2'], cooldownMinutes: 0 } },
+    qq: {
+      sendGroupMarkdown: async (target, content) => {
+        if (target === 'GROUP_DENIED') {
+          throw Object.assign(new Error('no proactive msg'), { code: 40034105 });
+        }
+        multiSent.push({ kind: 'markdown', target, content });
+      },
+      sendGroupText: async (target, content) => {
+        multiSent.push({ kind: 'text', target, content });
+      },
+    },
+    logger: captureLogger(),
+  });
+  const rMulti = await multiAlerter.notify('multi_iso', { title: '多目标测试', lines: ['原因：ok'] });
+  assert.equal(rMulti.sent, 1);
+  assert.equal(multiSent.length, 1);
+  assert.equal(multiSent[0].target, 'c2c:ADMIN2');
+  assert.equal(multiSent[0].kind, 'markdown');
+
+  const noDotAlerter = new AdminAlerter({
+    cfg: { alert: { enabled: true, targets: ['c2c:ADMIN1'], cooldownMinutes: 0 } },
+    qq: {
+      sendGroupMarkdown: async () => {
+        noDotMdAttempts += 1;
+        throw Object.assign(new Error('不允许发送URL'), { code: 40034005 });
+      },
+      sendGroupText: async (target, content) => {
+        multiSent.push({ kind: 'text', target, content });
+      },
+    },
+    logger: captureLogger(),
+  });
+  const rNoDot = await noDotAlerter.notify('nodot', { title: '纯中文告警', lines: ['原因：无域名文本'] });
+  assert.equal(rNoDot.sent, 1);
+  assert.equal(noDotMdAttempts, 1, '无域名可脱敏时不应重复发送完全相同的 Markdown');
 });

@@ -314,8 +314,9 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
     });
     if (r?.errors?.length) logger.warn(`${targetLabel(openid)} /最新 部分失败：${r.errors.join('；')}`);
     if (!r?.text) {
+      const errText = (r?.errors?.join('；') || '未知错误').replace(/\r?\n+/g, '；');
       await qq
-        .sendGroupReply(openid, `❌ 最新推文发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
+        .sendGroupReply(openid, `❌ 最新推文发送失败：${errText}`, msgId, 2)
         .catch(() => {});
     }
     logger.info(
@@ -324,7 +325,8 @@ async function replyLatest({ cfg, qq, poller, store, logger, openid, msgId, acco
   } catch (err) {
     logger.warn(`拉取最新推文失败：${err.message}`);
     try {
-      await qq.sendGroupReply(openid, `❌ 拉取最新推文失败：${err.message}`, msgId, 1);
+      const errText = String(err?.message || err || '未知错误').replace(/\r?\n+/g, '；');
+      await qq.sendGroupReply(openid, `❌ 拉取最新推文失败：${errText}`, msgId, 1);
     } catch {
       /* ignore */
     }
@@ -417,15 +419,17 @@ async function replyTweet({ cfg, qq, poller, logger, openid, msgId, arg }) {
     });
     if (r?.errors?.length) logger.warn(`${targetLabel(openid)} /转推 部分失败：${r.errors.join('；')}`);
     if (!r?.text) {
+      const errText = (r?.errors?.join('；') || '未知错误').replace(/\r?\n+/g, '；');
       await qq
-        .sendGroupReply(openid, `❌ 转推发送失败：${r?.errors?.join('；') || '未知错误'}`, msgId, 2)
+        .sendGroupReply(openid, `❌ 转推发送失败：${errText}`, msgId, 2)
         .catch(() => {});
     }
     logger.info(`${targetLabel(openid)} 手动转推：[${account.handle || account.key}] ${id}`);
   } catch (err) {
     logger.warn(`手动转推失败：${err.message}`);
     try {
-      await qq.sendGroupReply(openid, `❌ 转推失败：${err.message}`, msgId, 1);
+      const errText = String(err?.message || err || '未知错误').replace(/\r?\n+/g, '；');
+      await qq.sendGroupReply(openid, `❌ 转推失败：${errText}`, msgId, 1);
     } catch {
       /* ignore */
     }

@@ -1,5 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { isUrlRejectedError, sanitizeAlertText } from './alert.js';
+import { formatNoticeMarkdown } from './format.js';
 import { request, requestJson } from './http.js';
 import { imageDimensions, imageFallbackUrls, sleep, writeJsonAtomic } from './util.js';
 
@@ -184,14 +186,82 @@ export class QQClient {
     });
   }
 
-  /** 被动回复某条群消息（5 分钟内有效，不占用主动消息配额）。 */
-  async sendGroupReply(groupOpenid, content, msgId, seq = 1) {
-    return this.api('POST', this.targetPath(groupOpenid, 'messages'), {
+  /**
+   * 发送提示/回复等非推文消息：默认优先使用 Markdown（msg_type=2），
+   * 遇 QQ 拒绝 URL（40034005）时自动对域名去点重发，Markdown 发送失败时自动回退为纯文本（msg_type=0）；
+   * 频控（22009）与缺主动权限（40034105）直接透传，不无谓重试。
+   */
+  async sendGroupNotice(groupOpenid, content, extra = {}, opts = {}) {
+    const plain = String(content ?? '');
+    const safeOpts = opts || {};
+    const maxChars = this.cfg?.forward?.maxMarkdownChars ?? 4000;
+    const customMd =
+      typeof safeOpts.markdownContent === 'string' && safeOpts.markdownContent.trim()
+        ? safeOpts.markdownContent
+        : '';
+    const preferMd = safeOpts.markdown !== false && typeof this.sendGroupMarkdown === 'function';
+    let urlRejected = false;
+    let defangedPlain = null;
+    const getDefangedPlain = () => {
+      if (defangedPlain === null) {
+        defangedPlain = sanitizeAlertText(plain, { defangDomains: true });
+      }
+      return defangedPlain;
+    };
+
+    if (preferMd) {
+      const md = customMd || formatNoticeMarkdown(plain, { maxChars });
+      if (md) {
+        try {
+          const data = await this.sendGroupMarkdown(groupOpenid, md, extra);
+          return { ...(data && typeof data === 'object' ? data : {}), styleUsed: 'markdown' };
+        } catch (err) {
+          let mdErr = err;
+          if (isUrlRejectedError(err)) {
+            urlRejected = true;
+            const defangedMd = customMd
+              ? sanitizeAlertText(customMd, { defangDomains: true })
+              : formatNoticeMarkdown(getDefangedPlain(), { maxChars });
+            if (defangedMd && defangedMd !== md) {
+              try {
+                const data = await this.sendGroupMarkdown(groupOpenid, defangedMd, extra);
+                return { ...(data && typeof data === 'object' ? data : {}), styleUsed: 'markdown' };
+              } catch (retryErr) {
+                mdErr = retryErr;
+              }
+            }
+          }
+          const code = Number(mdErr?.code);
+          if (code === 22009 || code === 40034105) throw mdErr;
+          this.logger?.debug?.(`Markdown 提示消息发送失败，回退纯文本：${mdErr?.message || mdErr}`);
+        }
+      }
+    }
+
+    const initialPlain = urlRejected && getDefangedPlain() ? getDefangedPlain() : plain;
+    try {
+      const data = await this.sendGroupText(groupOpenid, initialPlain, extra);
+      return { ...(data && typeof data === 'object' ? data : {}), styleUsed: 'text' };
+    } catch (err) {
+      if (!urlRejected && isUrlRejectedError(err)) {
+        const dp = getDefangedPlain();
+        if (dp && dp !== initialPlain) {
+          const data = await this.sendGroupText(groupOpenid, dp, extra);
+          return { ...(data && typeof data === 'object' ? data : {}), styleUsed: 'text' };
+        }
+      }
+      throw err;
+    }
+  }
+
+  /** 被动回复某条群消息（5 分钟内有效，不占用主动消息配额）：默认 Markdown，失败回退纯文本。 */
+  async sendGroupReply(groupOpenid, content, msgId, seq = 1, opts = {}) {
+    return this.sendGroupNotice(
+      groupOpenid,
       content,
-      msg_type: 0,
-      msg_id: msgId,
-      msg_seq: seq,
-    });
+      { msg_id: msgId, msg_seq: seq },
+      opts,
+    );
   }
 
   /** 发送群 Ark 结构化卡片（msg_type=3，需要平台授予 Ark 权限）。 */
@@ -1090,7 +1160,7 @@ export class QQClient {
           result.errors.push(`${blockedImages} 张配图因内容违规无法发送`);
           const noteExtra = nextExtra();
           if (noteExtra) {
-            await this.sendGroupText(
+            await this.sendGroupNotice(
               groupOpenid,
               `⚠️ 有 ${blockedImages} 张配图因内容违规无法发送`,
               noteExtra,
@@ -1133,7 +1203,7 @@ export class QQClient {
           result.videosBlocked = (result.videosBlocked || 0) + 1;
           const extra = nextExtra();
           if (!extra) return;
-          await this.sendGroupText(
+          await this.sendGroupNotice(
             groupOpenid,
             '⚠️ 视频因内容违规无法发送',
             extra,

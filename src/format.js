@@ -142,12 +142,13 @@ export function extractHashtags(text) {
  */
 export function truncateMarkdown(text, max) {
   const src = String(text || '');
-  const limit = Number(max) > 0 ? Number(max) : 0;
+  const limit = Number(max) > 0 ? Math.floor(Number(max)) : 0;
   if (!limit || src.length <= limit) return src;
+  if (limit === 1) return '…';
 
-  let cut = src.slice(0, limit);
+  let cut = src.slice(0, limit - 1);
   const nl = cut.lastIndexOf('\n');
-  if (nl > limit * 0.5) cut = cut.slice(0, nl);
+  if (nl > (limit - 1) * 0.5) cut = cut.slice(0, nl);
 
   // 最后一行如果起了个链接/图片却没闭合，整行去掉
   const prevLine = cut.lastIndexOf('\n');
@@ -160,7 +161,31 @@ export function truncateMarkdown(text, max) {
     cut = prevLine >= 0 ? cut.slice(0, prevLine) : cut.slice(0, unclosedImg ? openImg : openParen);
   }
   // 切在半个 emoji 上会留下乱码，去掉末尾孤立的代理项
-  return `${dropLoneSurrogate(cut.trimEnd())}…`;
+  cut = dropLoneSurrogate(cut.trimEnd());
+
+  // 截断落在未闭合的 `**` 加粗块内时，自动补齐闭合符并保证总长不超过 limit
+  const finalPrev = cut.lastIndexOf('\n');
+  const finalLast = finalPrev >= 0 ? cut.slice(finalPrev + 1) : cut;
+  if (((finalLast.match(/\*\*/g) || []).length % 2) === 1) {
+    if (limit >= 4) {
+      let trimmed = cut;
+      if (trimmed.length > limit - 3) {
+        trimmed = dropLoneSurrogate(trimmed.slice(0, limit - 3).trimEnd());
+      }
+      const p2 = trimmed.lastIndexOf('\n');
+      const l2 = p2 >= 0 ? trimmed.slice(p2 + 1) : trimmed;
+      if (((l2.match(/\*\*/g) || []).length % 2) === 1) {
+        if (l2.endsWith('**') && !l2.slice(0, -2).includes('**')) {
+          return `${dropLoneSurrogate(trimmed.slice(0, -2).trimEnd())}…`;
+        }
+        return `${trimmed}…**`;
+      }
+      return `${trimmed}…`;
+    }
+    const openIdx = cut.lastIndexOf('**');
+    if (openIdx >= 0) cut = dropLoneSurrogate(cut.slice(0, openIdx).trimEnd());
+  }
+  return `${cut}…`;
 }
 /**
  * 长链接的显示文字：`idol-afterschool.com/…`（只留域名 + 省略号，点开还是原链接）。
@@ -359,7 +384,7 @@ export function escapeMarkdownText(text) {
       if (RULE_RE.test(line)) {
         return `\u200B${line}`;
       }
-      if (/^\s*(>|[-*+]\s|\d+[.)]\s|`{3})/.test(line)) {
+      if (/^\s*(>|[-*+]\s|\d+[.)]\s|(?:`{3}|~{3}))/.test(line)) {
         return `\u200B${line}`;
       }
       return line;
@@ -677,4 +702,113 @@ export function formatTweetMarkdown(tweet, cfg, ctx = {}) {
   }
 
   return truncateMarkdown(lines.join('\n'), cfg.forward.maxMarkdownChars ?? 4000);
+}
+
+const NOTICE_QUOTE_KEYS = new Set(['提示', '建议', '说明', '用法', '示例']);
+
+function escapeNoticeInline(text) {
+  // 阻断 ASCII 开头的 <tag> / <https://...> 被当成 HTML 标签吞掉，以及用户参数里的 [文案](链接) 注入，
+  // 同时保留中文占位符（如「<账号>」）可读且不引入多余反斜杠。
+  return String(text || '')
+    .replace(/<(?=[A-Za-z/!?])/g, '<\u200B')
+    .replace(/\]\(/g, ']\u200B(');
+}
+
+function escapeNoticeLine(line) {
+  return escapeNoticeInline(escapeMarkdownText(line));
+}
+
+function safeBold(text) {
+  const s = String(text || '').trim();
+  if (!s) return '';
+  if (s.includes('*')) return s;
+  // Windows 路径等以奇数个反斜杠结尾时，插零宽空格避免 `\*` 转义掉闭合的 `**`
+  if (/(?:^|[^\\])(?:\\\\)*\\$/.test(s)) return `**${s}\u200B**`;
+  return `**${s}**`;
+}
+
+/**
+ * 把指令回复、违规提示、管理员告警等非推文提示消息格式化为 QQ 原生 Markdown：
+ * - 单行提示：保留语义前缀并加粗关键前缀，避免整条长句被放大成标题；
+ * - 多行提示：首行用三级标题突出，状态条目转为列表，键值行加粗键名，
+ *   提示/建议/用法/说明及警告段落收入引用块，提升群聊与私聊可读性。
+ */
+export function formatNoticeMarkdown(plainText, opts = {}) {
+  const maxChars = opts?.maxChars ?? 4000;
+  const normalized = String(plainText || '').replace(/\r\n?/g, '\n');
+  const rawLines = normalized.split('\n');
+  let start = 0;
+  let end = rawLines.length - 1;
+  while (start <= end && !rawLines[start].trim()) start += 1;
+  while (end >= start && !rawLines[end].trim()) end -= 1;
+  if (start > end) return '';
+
+  const firstLine = rawLines[start].trim();
+  const restLines = rawLines.slice(start + 1, end + 1);
+
+  if (restLines.length === 0) {
+    // 显式枚举完整多码元 emoji，避免非 /u 字符类拆分代理对或变体选择符
+    const kv = firstLine.match(/^((?:✅|🔕|ℹ️|⚠️|❌|🚨|📌)\s*[^\s：（(\n][^：（(\n]{0,27})：(.+)$/);
+    const out = kv
+      ? `${safeBold(escapeNoticeInline(kv[1].trimEnd()))}：${escapeNoticeInline(kv[2])}`
+      : safeBold(escapeNoticeLine(firstLine));
+    return truncateMarkdown(out, maxChars);
+  }
+
+  const out = [`### ${safeBold(escapeNoticeLine(firstLine))}`, ''];
+  let block = 'none';
+  const pushBlank = () => {
+    if (out.length && out[out.length - 1] !== '') out.push('');
+  };
+
+  for (const raw of restLines) {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      pushBlank();
+      block = 'none';
+      continue;
+    }
+
+    if (/^(?:✅|🔕|▫️|📌)\s*/.test(trimmed)) {
+      if (block !== 'none' && block !== 'list') pushBlank();
+      out.push(`- ${escapeNoticeLine(trimmed)}`);
+      block = 'list';
+      continue;
+    }
+
+    if (/^⚠️\s*/.test(trimmed)) {
+      if (block !== 'none' && block !== 'quote') pushBlank();
+      out.push(`> ${escapeNoticeLine(trimmed)}`);
+      block = 'quote';
+      continue;
+    }
+
+    const kv = trimmed.match(/^([\u4e00-\u9fff]{1,6})：(.*)$/);
+    if (kv) {
+      const [, key, val] = kv;
+      const formatted = val ? `${safeBold(key)}：${escapeNoticeInline(val)}` : `${safeBold(key)}：`;
+      if (NOTICE_QUOTE_KEYS.has(key)) {
+        if (block !== 'none' && block !== 'quote') pushBlank();
+        out.push(`> ${formatted}`);
+        block = 'quote';
+      } else {
+        if (block !== 'none' && block !== 'list') pushBlank();
+        out.push(`- ${formatted}`);
+        block = 'list';
+      }
+      continue;
+    }
+
+    if (block === 'quote') {
+      out.push(`> ${escapeNoticeLine(trimmed)}`);
+      continue;
+    }
+
+    if (block === 'list') pushBlank();
+    out.push(escapeNoticeLine(trimmed));
+    block = 'text';
+  }
+
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return truncateMarkdown(out.join('\n'), maxChars);
 }

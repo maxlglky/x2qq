@@ -423,10 +423,10 @@ function routeLogPrefix(route) {
 
 /** 用于启动提示与 /翻译 开 回复的人类可读路由链描述（带接入方式标注）。 */
 export function formatRouteChain(conf = {}) {
-  if (!conf || conf.provider === 'x') return 'X 自带的中文翻译';
+  if (!conf || conf.provider === 'x') return 'X自带的中文翻译';
   const list = Array.isArray(conf.routes) ? conf.routes.filter(Boolean) : [];
-  if (!list.length) return 'X 自动翻译（未配齐可用模型路由）';
-  return `${list.map((r) => routeTag(r)).join(' → ')} → X 自动翻译`;
+  if (!list.length) return 'X自动翻译（未配齐可用模型路由）';
+  return `${list.map((r) => routeTag(r)).join('→')}→X自动翻译`;
 }
 
 /**
